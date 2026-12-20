@@ -21,6 +21,12 @@ def fail(message: str) -> None:
     raise SystemExit(2)
 
 
+def configure_output_encoding() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def ensure_packager(env: dict[str, str]) -> None:
     executable = f"cargo-packager{'.exe' if os.name == 'nt' else ''}"
     local = TOOLS / "bin" / executable
@@ -49,6 +55,7 @@ def ensure_packager(env: dict[str, str]) -> None:
 
 
 def main() -> None:
+    configure_output_encoding()
     parser = argparse.ArgumentParser(description="打包拾光拼贴安装包")
     parser.add_argument("target", choices=["dmg", "exe"], help="dmg（macOS）或 exe（Windows）")
     parser.add_argument(
