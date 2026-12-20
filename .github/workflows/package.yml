@@ -1,0 +1,72 @@
+name: Package installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: dmg
+            artifact: shiguang-collage-macos-arm64-dmg
+            files: target/package/*.dmg
+            packager-cache: ~/Library/Caches/.cargo-packager
+            command: python3 scripts/package.py dmg
+          - os: macos-15-intel
+            target: dmg-intel
+            artifact: shiguang-collage-macos-intel-dmg
+            files: target/package/*.dmg
+            packager-cache: ~/Library/Caches/.cargo-packager
+            command: python3 scripts/package.py dmg
+          - os: windows-latest
+            target: exe
+            artifact: shiguang-collage-windows-exe
+            files: target/package/*-setup.exe
+            packager-cache: ~/AppData/Local/.cargo-packager
+            command: python scripts/package.py exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-${{ matrix.artifact }}
+
+      - name: Cache cargo-packager
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/package-tools
+            ${{ matrix.packager-cache }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-packager-${{ hashFiles('scripts/package.py', 'Cargo.toml') }}
+
+      - name: Build installer
+        run: ${{ matrix.command }}
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          retention-days: 14

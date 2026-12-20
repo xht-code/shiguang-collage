@@ -1,0 +1,47 @@
+[package]
+name = "shiguang-collage"
+version = "0.1.0"
+edition = "2024"
+description = "拾光拼贴 · Collage Studio — Rust + GPUI + GPUI Kit desktop app"
+
+[[bin]]
+name = "shiguang-collage"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.0.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+tiny-skia = "0.12"
+crc32fast = "1.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSImage", "NSApplication"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+tauri-winres = "0.3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[package.metadata.packager]
+product-name = "拾光拼贴"
+identifier = "com.shiguang.collage"
+publisher = "Shiguang"
+category = "Photography"
+icons = ["assets/logo/AppIcon.icns", "assets/logo/icon.ico"]
+out-dir = "target/package"
+before-packaging-command = "cargo build --release"
+
+[package.metadata.packager.dmg]
+window-size = { width = 600, height = 400 }
+app-position = { x = 160, y = 180 }
+application-folder-position = { x = 440, y = 180 }
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/logo/icon.ico"
+installer-mode = "currentUser"
