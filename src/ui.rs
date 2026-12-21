@@ -191,9 +191,14 @@ impl CollageApp {
             .frame_editor
             .as_ref()
             .is_some_and(|ed| ed.drag.is_some());
-        let interacting = self.drag.is_some() || self.anim.is_some() || frame_dragging;
+        let interacting = self
+            .drag
+            .as_ref()
+            .is_some_and(|d| !matches!(&d.kind, DragKind::Pan { .. }))
+            || self.anim.is_some()
+            || frame_dragging;
         let dpr_eff = if interacting {
-            1.0
+            dpr.clamp(1.0, 1.5)
         } else {
             dpr.clamp(1.0, 2.0)
         };
