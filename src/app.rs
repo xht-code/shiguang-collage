@@ -41,6 +41,13 @@ pub struct BatchItem {
     pub thumb: Arc<RenderImage>,
 }
 
+#[derive(Clone)]
+pub struct PhotoDrag {
+    pub id: ItemId,
+    pub thumb: Arc<RenderImage>,
+    pub batch: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportFormat {
     Png,
@@ -822,9 +829,22 @@ impl CollageApp {
                     .cloned()
                     .collect();
                 let mut restored = items;
+                let order: Vec<ItemId> = self.items.iter().map(|it| it.id).collect();
+                let mut reordered = false;
+                if restored.iter().all(|it| order.contains(&it.id)) {
+                    let before: Vec<ItemId> = restored.iter().map(|it| it.id).collect();
+                    restored.sort_by_key(|it| {
+                        order
+                            .iter()
+                            .position(|id| *id == it.id)
+                            .unwrap_or(usize::MAX)
+                    });
+                    reordered = restored.iter().map(|it| it.id).ne(before);
+                }
                 let added = !extra.is_empty();
-                if added {
-                    let total = restored.len() + extra.len();
+                if added || reordered {
+                    let known_len = restored.len();
+                    let total = known_len + extra.len();
                     let targets = compute_layout(
                         self.layout,
                         total,
@@ -832,13 +852,16 @@ impl CollageApp {
                         self.margin,
                         self.active_insert(),
                     );
-                    apply_targets(&mut extra, &targets[restored.len()..]);
+                    if reordered {
+                        apply_targets(&mut restored, &targets[..known_len]);
+                    }
+                    apply_targets(&mut extra, &targets[known_len..]);
                     restored.extend(extra);
                 }
                 self.items = restored;
                 self.pan = pan;
                 self.normalize_margins();
-                if added {
+                if added || reordered {
                     self.record_history();
                 }
             } else {
@@ -1484,6 +1507,39 @@ impl CollageApp {
         if self.record_history() {
             self.hover_id = None;
         }
+    }
+
+    pub fn reorder_items(&mut self, from: ItemId, to: ItemId, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let (Some(from_idx), Some(to_idx)) = (
+            self.items.iter().position(|it| it.id == from),
+            self.items.iter().position(|it| it.id == to),
+        ) else {
+            return;
+        };
+        self.finish_animation(true);
+        move_item(&mut self.items, from_idx, to_idx);
+        self.apply_layout(self.layout, true, false, cx);
+        if self.frame_editor_backup.is_none() {
+            self.record_history();
+        }
+        cx.refresh_windows();
+    }
+
+    pub fn reorder_batch_items(&mut self, from: ItemId, to: ItemId, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let (Some(from_idx), Some(to_idx)) = (
+            self.batch_items.iter().position(|it| it.id == from),
+            self.batch_items.iter().position(|it| it.id == to),
+        ) else {
+            return;
+        };
+        move_item(&mut self.batch_items, from_idx, to_idx);
+        cx.refresh_windows();
     }
 
     pub fn toggle_shadow(&mut self) {
@@ -3187,6 +3243,29 @@ fn thumb_render_image(rgba: &image::RgbaImage) -> Arc<RenderImage> {
     paint::render_image_from_pixmap(&pix)
 }
 
+fn card_thumb_dims(w: u32, h: u32) -> (u32, u32) {
+    let scale = (PHOTO_CARD_W * 2.0 / w as f32)
+        .max(PHOTO_CARD_H * 2.0 / h as f32)
+        .min(1.0);
+    let mut tw = ((w as f32 * scale).round() as u32).max(1);
+    let mut th = ((h as f32 * scale).round() as u32).max(1);
+    let cap = (THUMB_MAX_SIDE as f32 / tw.max(th) as f32).min(1.0);
+    if cap < 1.0 {
+        tw = ((tw as f32 * cap).round() as u32).max(1);
+        th = ((th as f32 * cap).round() as u32).max(1);
+    }
+    (tw, th)
+}
+
+fn thumb_resize(src: &image::RgbaImage, tw: u32, th: u32) -> image::RgbaImage {
+    let (w, h) = src.dimensions();
+    if tw >= w || th >= h || (w / tw < 4 && h / th < 4) {
+        return resize_rgba(src, tw, th, image::imageops::FilterType::CatmullRom);
+    }
+    let mid = image::imageops::thumbnail(src, (tw * 2).min(w), (th * 2).min(h));
+    resize_rgba(&mid, tw, th, image::imageops::FilterType::CatmullRom)
+}
+
 fn decode_collage_one(path: &Path) -> Result<DecodedCollage, String> {
     let rgba = decode_rgba(path)?;
     let (w, h) = rgba.dimensions();
@@ -3200,12 +3279,8 @@ fn decode_collage_one(path: &Path) -> Result<DecodedCollage, String> {
     } else {
         rgba.clone()
     };
-    let (ttw, tth) = scaled_dims(w, h, 180);
-    let thumb_rgba = if w > 180 || h > 180 {
-        resize_rgba(&rgba, ttw, tth, image::imageops::FilterType::Triangle)
-    } else {
-        rgba.clone()
-    };
+    let (ttw, tth) = card_thumb_dims(w, h);
+    let thumb_rgba = thumb_resize(&proxy_rgba, ttw, tth);
     Ok(DecodedCollage {
         name,
         width: w,
@@ -3223,12 +3298,8 @@ fn decode_batch_one(path: &Path) -> Result<DecodedBatch, String> {
         return Err("empty image".into());
     }
     let name = clean_name(&file_name_of(path));
-    let (tw, th) = scaled_dims(w, h, BATCH_THUMB_MAX);
-    let thumb_rgba = if w.max(h) > BATCH_THUMB_MAX {
-        resize_rgba(&rgba, tw, th, image::imageops::FilterType::Triangle)
-    } else {
-        rgba
-    };
+    let (tw, th) = card_thumb_dims(w, h);
+    let thumb_rgba = thumb_resize(&rgba, tw, th);
     Ok(DecodedBatch {
         name,
         width: w,
@@ -3492,10 +3563,10 @@ impl CollageApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_margins, content_world, pan_axis_range};
+    use super::{card_thumb_dims, clamp_margins, content_world, pan_axis_range, thumb_resize};
     use crate::model::{
-        BG_H, BG_W, DocCanvas, InsertRect, Item, MIN_INSERT_SIDE, SAFE_H, SAFE_W, SAFE_X, SAFE_Y,
-        SHELL_MARGIN,
+        BG_H, BG_W, DocCanvas, InsertRect, Item, MIN_INSERT_SIDE, PHOTO_CARD_H, PHOTO_CARD_W,
+        SAFE_H, SAFE_W, SAFE_X, SAFE_Y, SHELL_MARGIN, THUMB_MAX_SIDE,
     };
 
     fn single_item(x: f32, y: f32, w: f32, h: f32) -> Item {
@@ -3616,5 +3687,35 @@ mod tests {
             &mut batch_margin,
         );
         assert_eq!((collage_margin, batch_margin), (90.0, 90.0));
+    }
+
+    #[test]
+    fn card_thumb_dims_cover_the_retina_card() {
+        let min_w = (PHOTO_CARD_W * 2.0) as u32;
+        let min_h = (PHOTO_CARD_H * 2.0) as u32;
+        for (w, h) in [(1080, 2280), (1920, 1080), (3000, 4000), (1080, 1080)] {
+            let (tw, th) = card_thumb_dims(w, h);
+            assert!(tw >= min_w && th >= min_h, "{w}x{h} -> {tw}x{th}");
+            assert!(tw.max(th) <= THUMB_MAX_SIDE);
+            let ratio_diff = (tw as f32 / th as f32 - w as f32 / h as f32).abs();
+            assert!(ratio_diff < 0.01, "{w}x{h} -> {tw}x{th}");
+        }
+        assert_eq!(card_thumb_dims(1080, 2280), (250, 528));
+        assert_eq!(card_thumb_dims(1920, 1080), (277, 156));
+        assert_eq!(card_thumb_dims(40, 30), (40, 30));
+        assert_eq!(card_thumb_dims(1000, 10000), (64, 640));
+    }
+
+    #[test]
+    fn thumb_resize_matches_card_dims() {
+        let src = image::RgbaImage::from_pixel(1080, 2280, image::Rgba([200, 100, 50, 255]));
+        let (tw, th) = card_thumb_dims(1080, 2280);
+        let out = thumb_resize(&src, tw, th);
+        assert_eq!(out.dimensions(), (tw, th));
+        let px = out.get_pixel(tw / 2, th / 2).0;
+        assert!(px[0].abs_diff(200) <= 1 && px[1].abs_diff(100) <= 1 && px[2].abs_diff(50) <= 1);
+        assert_eq!(px[3], 255);
+        let small = image::RgbaImage::from_pixel(40, 30, image::Rgba([10, 20, 30, 255]));
+        assert_eq!(thumb_resize(&small, 40, 30).dimensions(), (40, 30));
     }
 }

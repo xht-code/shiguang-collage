@@ -723,19 +723,23 @@ impl CollageApp {
     fn photo_card(
         &self,
         id_str: SharedString,
+        item_id: ItemId,
         thumb: Arc<RenderImage>,
         index: usize,
         selected: bool,
+        batch: bool,
         on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_drop: impl Fn(&PhotoDrag, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let group_name = SharedString::from(format!("card-hover-{}", id_str));
+        let drag_thumb = thumb.clone();
         h_flex()
             .id(SharedString::from(format!("card-{}", id_str)))
             .group(group_name.clone())
             .relative()
-            .w(px(125.))
-            .h(px(78.))
+            .w(px(PHOTO_CARD_W))
+            .h(px(PHOTO_CARD_H))
             .flex_none()
             .rounded(px(11.))
             .overflow_hidden()
@@ -793,6 +797,26 @@ impl CollageApp {
                         on_remove(ev, w, cx);
                     }),
             )
+            .on_drag(
+                PhotoDrag {
+                    id: item_id,
+                    thumb: drag_thumb,
+                    batch,
+                },
+                |drag, _, _, cx| {
+                    cx.new(|_| PhotoDragPreview {
+                        thumb: drag.thumb.clone(),
+                    })
+                },
+            )
+            .drag_over::<PhotoDrag>(move |style, drag, _, _| {
+                if drag.id != item_id && drag.batch == batch {
+                    style.border_color(rgb(ACCENT)).shadow_md()
+                } else {
+                    style
+                }
+            })
+            .on_drop(on_drop)
             .on_click(on_select)
     }
 
@@ -810,11 +834,18 @@ impl CollageApp {
                 let selected = self.batch_selected == Some(it.id);
                 grid = grid.child(self.photo_card(
                     SharedString::from(format!("b-{}", id)),
+                    id,
                     it.thumb.clone(),
                     index,
                     selected,
+                    true,
                     cx.listener(move |this, _: &ClickEvent, _w, cx| this.select_batch_item(id, cx)),
                     cx.listener(move |this, _: &ClickEvent, _w, cx| this.remove_batch_item(id, cx)),
+                    cx.listener(move |this, drag: &PhotoDrag, _w, cx| {
+                        if drag.batch {
+                            this.reorder_batch_items(drag.id, id, cx);
+                        }
+                    }),
                 ));
             }
         } else {
@@ -826,14 +857,21 @@ impl CollageApp {
                 let selected = self.selected_id == Some(id);
                 grid = grid.child(self.photo_card(
                     SharedString::from(format!("p-{}", id)),
+                    id,
                     asset.thumb.clone(),
                     index,
                     selected,
+                    false,
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_item(id, window, cx)
                     }),
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.remove_item(id, window, cx)
+                    }),
+                    cx.listener(move |this, drag: &PhotoDrag, _window, cx| {
+                        if !drag.batch {
+                            this.reorder_items(drag.id, id, cx);
+                        }
                     }),
                 ));
             }
@@ -4380,5 +4418,28 @@ impl Render for CollageApp {
             .when(has_export, |el| el.child(modal))
             .when(has_print, |el| el.child(print_modal))
             .child(toasts)
+    }
+}
+
+struct PhotoDragPreview {
+    thumb: Arc<RenderImage>,
+}
+
+impl Render for PhotoDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(PHOTO_CARD_W))
+            .h(px(PHOTO_CARD_H))
+            .rounded(px(11.))
+            .overflow_hidden()
+            .border(px(2.))
+            .border_color(rgb(ACCENT))
+            .shadow_lg()
+            .opacity(0.92)
+            .child(
+                img(self.thumb.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
     }
 }

@@ -59,7 +59,9 @@ pub const SHELL_MARGIN: f32 = 40.0;
 pub const ROT_OFFSET: f32 = 28.0;
 pub const MAX_PHOTOS: usize = 36;
 pub const MAX_BATCH: usize = 200;
-pub const BATCH_THUMB_MAX: u32 = 360;
+pub const PHOTO_CARD_W: f32 = 125.0;
+pub const PHOTO_CARD_H: f32 = 78.0;
+pub const THUMB_MAX_SIDE: u32 = 640;
 pub const MIN_VISIBLE_SIDE: f32 = 24.0;
 pub const MIN_SCALE: f32 = 0.1;
 pub const MAX_SCALE: f32 = 5.0;
@@ -972,6 +974,14 @@ pub fn natural_compare(a: &str, b: &str) -> std::cmp::Ordering {
     (av.len() - i).cmp(&(bv.len() - j))
 }
 
+pub fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) {
+    if from == to || from >= items.len() || to >= items.len() {
+        return;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+}
+
 pub fn batch_output_base_name(item_name: &str, index: usize, prefix: &str) -> String {
     let raw = sanitize_base_name(item_name);
     let raw = if raw.is_empty() {
@@ -1375,6 +1385,19 @@ mod tests {
         v.sort_by(|a, b| natural_compare(a, b));
         assert_eq!(v, vec!["p1", "p2", "P3", "p10", "p20"]);
         assert_eq!(natural_compare("照片2", "照片10"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn move_item_reorders_both_directions() {
+        let mut v = vec![0, 1, 2, 3];
+        move_item(&mut v, 0, 2);
+        assert_eq!(v, vec![1, 2, 0, 3]);
+        move_item(&mut v, 3, 1);
+        assert_eq!(v, vec![1, 3, 2, 0]);
+        move_item(&mut v, 2, 2);
+        assert_eq!(v, vec![1, 3, 2, 0]);
+        move_item(&mut v, 0, 9);
+        assert_eq!(v, vec![1, 3, 2, 0]);
     }
 
     #[test]
