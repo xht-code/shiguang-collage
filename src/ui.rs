@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -1159,6 +1159,71 @@ impl CollageApp {
         value: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let editing = self.slider_edit == Some(kind);
+        let value_el = if editing {
+            div()
+                .id(SharedString::from(format!("slider-input-{:?}", kind)))
+                .min_w(px(48.))
+                .h(px(20.))
+                .px(px(4.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(PANEL_STRONG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if ev.button != MouseButton::Left || this.slider_edit.is_none() {
+                        return;
+                    }
+                    this.commit_slider_edit(cx);
+                    this.release_slider_focus(window, cx);
+                }))
+                .child(
+                    Input::new(&self.slider_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .with_size(Size::XSmall)
+                        .w(px(28.))
+                        .px(px(0.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK))
+                        .text_align(TextAlign::Center),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(17.))
+                        .text_color(rgb(INK))
+                        .child(slider_unit(kind)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("slider-value-{:?}", kind)))
+                .min_w(px(48.))
+                .px(px(7.))
+                .h(px(20.))
+                .rounded(px(5.))
+                .bg(rgb(0xf3ece3))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(INK))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xece2d5)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.begin_slider_edit(kind, window, cx);
+                }))
+                .child(value)
+                .into_any_element()
+        };
         v_flex()
             .gap(px(3.))
             .w_full()
@@ -1176,21 +1241,7 @@ impl CollageApp {
                             .text_color(rgb(INK_SOFT))
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .min_w(px(48.))
-                            .px(px(7.))
-                            .h(px(20.))
-                            .rounded(px(5.))
-                            .bg(rgb(0xf3ece3))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .child(value),
-                    ),
+                    .child(value_el),
             )
             .child(self.soft_slider(kind, cx))
     }
@@ -1459,22 +1510,25 @@ impl CollageApp {
             + SHELL_MARGIN
             + insert.y * scale
             + insert.h / 2.0 * scale;
+        let empty_scale = (((insert.w * scale - 16.0) / 280.0)
+            .min((insert.h * scale - 16.0) / 236.0))
+        .clamp(0.3, 1.0);
 
         let empty_state = div().when(empty, |el| {
             el.absolute()
-                .left(px(center_x - 140.))
-                .top(px(center_y - 118.))
-                .w(px(280.))
+                .left(px(center_x - 140.0 * empty_scale))
+                .top(px(center_y - 118.0 * empty_scale))
+                .w(px(280.0 * empty_scale))
                 .v_flex()
                 .items_center()
                 .gap(px(0.))
                 .child(
                     div()
-                        .size(px(72.))
-                        .mb(px(14.))
-                        .rounded(px(36.))
+                        .size(px(72.0 * empty_scale))
+                        .mb(px(14.0 * empty_scale))
+                        .rounded(px(36.0 * empty_scale))
                         .bg(rgb(0xfbf5ee))
-                        .border(px(1.4))
+                        .border(px((1.4 * empty_scale).max(1.0)))
                         .border_dashed()
                         .border_color(rgb(0xd6c2b1))
                         .flex()
@@ -1486,16 +1540,16 @@ impl CollageApp {
                             } else {
                                 IconName::Image
                             })
-                            .size(px(28.))
+                            .size(px(28.0 * empty_scale))
                             .text_color(rgb(ACCENT)),
                         ),
                 )
                 .child(
                     div()
                         .font_family("Songti SC")
-                        .text_size(px(18.))
+                        .text_size(px(18.0 * empty_scale))
                         .font_weight(FontWeight::BOLD)
-                        .line_height(px(25.6))
+                        .line_height(px(25.6 * empty_scale))
                         .text_color(rgb(INK))
                         .text_center()
                         .child(if in_batch {
@@ -1506,10 +1560,10 @@ impl CollageApp {
                 )
                 .child(
                     div()
-                        .mt(px(7.))
-                        .mb(px(16.))
-                        .text_size(px(11.5))
-                        .line_height(px(20.7))
+                        .mt(px(7.0 * empty_scale))
+                        .mb(px(16.0 * empty_scale))
+                        .text_size(px(11.5 * empty_scale))
+                        .line_height(px(20.7 * empty_scale))
                         .text_color(rgb(MUTED))
                         .text_center()
                         .child(if in_batch {
@@ -1523,21 +1577,23 @@ impl CollageApp {
                         .occlude()
                         .id("empty-actions")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .gap(px(8.))
-                        .child(btn_primary(
+                        .gap(px(8.0 * empty_scale))
+                        .child(btn_primary_scaled(
                             "empty-add",
                             None,
                             "添加照片",
                             34.0,
                             14.0,
+                            empty_scale,
                             cx.listener(|this, _: &ClickEvent, _w, cx| this.pick_photos(cx)),
                         ))
-                        .child(btn_ghost(
+                        .child(btn_ghost_scaled(
                             "empty-folder",
                             None,
                             "选择文件夹",
                             34.0,
                             14.0,
+                            empty_scale,
                             cx.listener(|this, _: &ClickEvent, _w, cx| this.pick_folder(cx)),
                         )),
                 )
@@ -3972,26 +4028,42 @@ fn btn_primary(
     px_pad: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    btn_primary_scaled(id, icon, label, height, px_pad, 1.0, on_click)
+}
+
+fn btn_primary_scaled(
+    id: &'static str,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    height: f32,
+    px_pad: f32,
+    scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let mut el = h_flex()
         .id(id)
-        .h(px(height))
-        .px(px(px_pad))
-        .gap(px(6.))
+        .h(px(height * scale))
+        .px(px(px_pad * scale))
+        .gap(px(6. * scale))
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(px(10. * scale))
         .bg(rgb(ACCENT))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ACCENT_DEEP)));
     if let Some(icon) = icon {
-        el = el.child(Icon::new(icon).size(px(15.)).text_color(rgb(0xfffaf5)));
+        el = el.child(
+            Icon::new(icon)
+                .size(px(15. * scale))
+                .text_color(rgb(0xfffaf5)),
+        );
     }
     el.child(
         div()
-            .text_size(px(12.5))
+            .text_size(px(12.5 * scale))
             .font_weight(FontWeight::SEMIBOLD)
-            .line_height(px(16.))
+            .line_height(px(16. * scale))
             .text_color(rgb(0xfffaf5))
             .child(label.into()),
     )
@@ -4078,28 +4150,44 @@ fn btn_ghost(
     px_pad: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    btn_ghost_scaled(id, icon, label, height, px_pad, 1.0, on_click)
+}
+
+fn btn_ghost_scaled(
+    id: &'static str,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    height: f32,
+    px_pad: f32,
+    scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let mut el = h_flex()
         .id(id)
-        .h(px(height))
-        .px(px(px_pad))
-        .gap(px(6.))
+        .h(px(height * scale))
+        .px(px(px_pad * scale))
+        .gap(px(6. * scale))
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(px(10. * scale))
         .bg(rgba_a(0x000000, 0.0))
         .border_1()
         .border_color(rgb(LINE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0xf3ebe1)).border_color(rgb(LINE_STRONG)));
     if let Some(icon) = icon {
-        el = el.child(Icon::new(icon).size(px(15.)).text_color(rgb(INK_SOFT)));
+        el = el.child(
+            Icon::new(icon)
+                .size(px(15. * scale))
+                .text_color(rgb(INK_SOFT)),
+        );
     }
     el.child(
         div()
-            .text_size(px(12.5))
+            .text_size(px(12.5 * scale))
             .font_weight(FontWeight::SEMIBOLD)
-            .line_height(px(16.))
+            .line_height(px(16. * scale))
             .text_color(rgb(INK_SOFT))
             .child(label.into()),
     )
@@ -4418,6 +4506,14 @@ impl Render for CollageApp {
             .when(has_export, |el| el.child(modal))
             .when(has_print, |el| el.child(print_modal))
             .child(toasts)
+    }
+}
+
+fn slider_unit(kind: SliderKind) -> &'static str {
+    match kind {
+        SliderKind::Scale => "%",
+        SliderKind::Rot | SliderKind::BatchRot => "°",
+        _ => "px",
     }
 }
 

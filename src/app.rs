@@ -217,6 +217,17 @@ fn clamp_margins(area: InsertRect, collage_margin: &mut f32, batch_margin: &mut 
     *batch_margin = clamp_margin(area, *batch_margin);
 }
 
+fn parse_slider_input(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    let t = t
+        .strip_suffix("px")
+        .or_else(|| t.strip_suffix('%'))
+        .or_else(|| t.strip_suffix('°'))
+        .unwrap_or(t)
+        .trim();
+    t.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SliderKind {
     Margin,
@@ -355,6 +366,8 @@ pub struct CollageApp {
     pub export_name_input: Entity<InputState>,
     pub pos_x_input: Entity<InputState>,
     pub pos_y_input: Entity<InputState>,
+    pub slider_input: Entity<InputState>,
+    pub slider_edit: Option<SliderKind>,
     pub slider_drag: Option<SliderKind>,
     pub slider_bounds: Rc<RefCell<HashMap<SliderKind, Bounds<Pixels>>>>,
     pub drop_art: Arc<RenderImage>,
@@ -390,6 +403,7 @@ impl CollageApp {
         let export_name_input = cx.new(|cx| InputState::new(window, cx));
         let pos_x_input = cx.new(|cx| InputState::new(window, cx));
         let pos_y_input = cx.new(|cx| InputState::new(window, cx));
+        let slider_input = cx.new(|cx| InputState::new(window, cx));
         let frame_name_input = cx.new(|cx| InputState::new(window, cx));
 
         let focus_handle = cx.focus_handle();
@@ -412,7 +426,10 @@ impl CollageApp {
             margin: DEFAULT_MARGIN,
             clip_to_frame: true,
             show_guides: true,
-            zoom: 1.0,
+            zoom: std::env::var("FRAMELY_ZOOM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0),
             pan: point(px(0.0), px(0.0)),
             fit: 0.4,
             vp_size: (600.0, 600.0),
@@ -436,6 +453,8 @@ impl CollageApp {
             export_name_input,
             pos_x_input,
             pos_y_input,
+            slider_input,
+            slider_edit: None,
             slider_drag: None,
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             drop_art,
@@ -480,6 +499,24 @@ impl CollageApp {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.commit_position_inputs(window, cx);
                 }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &this.slider_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    if this.slider_edit.is_some() {
+                        this.commit_slider_edit(cx);
+                        this.release_slider_focus(window, cx);
+                    }
+                }
+                InputEvent::Blur => {
+                    if this.slider_edit.is_some() {
+                        this.commit_slider_edit(cx);
+                    }
+                }
+                _ => {}
             },
         ));
 
@@ -2196,6 +2233,77 @@ impl CollageApp {
         cx.refresh_windows();
     }
 
+    pub fn slider_raw_value(&self, kind: SliderKind) -> String {
+        let v = self.slider_value(kind);
+        match kind {
+            SliderKind::Rot | SliderKind::BatchRot => display_angle(v).to_string(),
+            _ => (v.round() as i32).to_string(),
+        }
+    }
+
+    pub fn begin_slider_edit(
+        &mut self,
+        kind: SliderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.slider_edit == Some(kind) {
+            return;
+        }
+        if self.slider_edit.is_some() {
+            self.commit_slider_edit(cx);
+        }
+        self.slider_edit = Some(kind);
+        let raw = self.slider_raw_value(kind);
+        self.slider_input.update(cx, |state, cx| {
+            state.set_value(raw, window, cx);
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+        cx.refresh_windows();
+    }
+
+    pub fn commit_slider_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.slider_edit.take() else {
+            return;
+        };
+        let raw = self.slider_input.read(cx).value().to_string();
+        if let Some(value) = parse_slider_input(&raw) {
+            let (min, max) = self.slider_range(kind);
+            let value = match kind {
+                SliderKind::Rot | SliderKind::BatchRot => {
+                    let a = normalize_angle(value.round());
+                    if a == -180.0 && value > 0.0 { 180.0 } else { a }
+                }
+                _ => value.clamp(min, max),
+            };
+            self.slider_set(kind, value, cx);
+            if !matches!(
+                kind,
+                SliderKind::BatchRadius | SliderKind::BatchBorder | SliderKind::BatchRot
+            ) {
+                self.record_history();
+            }
+        }
+        cx.refresh_windows();
+    }
+
+    pub fn release_slider_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            if this.slider_edit.is_some() {
+                return;
+            }
+            if this
+                .slider_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                window.focus(&this.focus_handle, cx);
+            }
+        });
+    }
+
     pub fn commit_position_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel) = self.selected().cloned() else {
             return;
@@ -3444,6 +3552,7 @@ impl CollageApp {
             self.export_name_input.read(cx).focus_handle(cx),
             self.pos_x_input.read(cx).focus_handle(cx),
             self.pos_y_input.read(cx).focus_handle(cx),
+            self.slider_input.read(cx).focus_handle(cx),
             self.frame_name_input.read(cx).focus_handle(cx),
         ];
         handles.iter().any(|h| h.contains_focused(window, cx))
@@ -3464,6 +3573,13 @@ impl CollageApp {
             if key == "escape" {
                 self.close_print(cx);
             }
+            return;
+        }
+        if self.slider_edit.is_some() && key == "escape" {
+            self.slider_edit = None;
+            self.release_slider_focus(window, cx);
+            cx.refresh_windows();
+            cx.stop_propagation();
             return;
         }
         if self.any_input_focused(window, cx) {
