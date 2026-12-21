@@ -77,7 +77,7 @@ DMG 需在 macOS 上打包，EXE 需在 Windows 上打包；打包配置、应�
 
 ### GitHub Actions
 
-推送到 `v*` 标签或手动运行 **Package installers** 工作流，会在原生 `macos-15`（Apple Silicon）、`macos-15-intel`（Intel）、Windows runner 上分别打包 DMG 和 NSIS 安装程序，并上传为构建产物。工作流不运行测试，并缓存 Rust 构建、`cargo-packager` 本体及打包器下载的 NSIS/DMG 工具。
+推送到 `v*` 标签或手动运行 **Package installers** 工作流，会在 `macos-15`（Apple Silicon）上分别原生构建 Apple Silicon DMG、交叉编译 Intel DMG，并在 Windows runner 上打包 NSIS 安装程序，上传为构建产物。工作流不运行测试，并缓存 Rust 构建、`cargo-packager` 本体及打包器下载的 NSIS/DMG 工具。
 
 ```bash
 git tag v0.1.1

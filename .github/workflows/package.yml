@@ -24,18 +24,21 @@ jobs:
           - os: macos-15
             target: dmg
             artifact: shiguang-collage-macos-arm64-dmg
+            rust-cache-key: package-shiguang-collage-macos-arm64-dmg
             files: target/package/*.dmg
             packager-cache: ~/Library/Caches/.cargo-packager
             command: python3 scripts/package.py dmg
-          - os: macos-15-intel
+          - os: macos-15
             target: dmg-intel
             artifact: shiguang-collage-macos-intel-dmg
+            rust-cache-key: package-shiguang-collage-macos-intel-dmg-arm64-host-v1
             files: target/package/*.dmg
             packager-cache: ~/Library/Caches/.cargo-packager
-            command: python3 scripts/package.py dmg
+            command: python3 scripts/package.py dmg --arch x64
           - os: windows-latest
             target: exe
             artifact: shiguang-collage-windows-exe
+            rust-cache-key: package-shiguang-collage-windows-exe
             files: target/package/*-setup.exe
             packager-cache: ~/AppData/Local/.cargo-packager
             command: python scripts/package.py exe
@@ -47,10 +50,14 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Add Intel cross-compilation target
+        if: matrix.target == 'dmg-intel'
+        run: rustup target add x86_64-apple-darwin
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: package-${{ matrix.artifact }}
+          key: ${{ matrix.rust-cache-key }}
 
       - name: Cache cargo-packager
         uses: actions/cache@v4
@@ -58,7 +65,9 @@ jobs:
           path: |
             target/package-tools
             ${{ matrix.packager-cache }}
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-packager-${{ hashFiles('scripts/package.py', 'Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-packager-0.11.8-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-packager-
 
       - name: Build installer
         run: ${{ matrix.command }}
