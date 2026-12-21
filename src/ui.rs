@@ -197,12 +197,6 @@ impl CollageApp {
         } else {
             dpr.clamp(1.0, 2.0)
         };
-        let key = self.scene_key(dpr_eff);
-        if let Some(s) = &self.scene {
-            if s.key == key {
-                return;
-            }
-        }
         let s = self.fit * self.zoom;
         let unit = s * dpr_eff;
         let wg = self.world_geometry(s);
@@ -230,6 +224,12 @@ impl CollageApp {
             }
         } else {
             self.bg_scaled_cache = None;
+        }
+        let key = self.scene_key(dpr_eff);
+        if let Some(scene) = &self.scene {
+            if scene.key == key {
+                return;
+            }
         }
 
         let editor_waiting_for_insert = self
@@ -347,7 +347,7 @@ impl CollageApp {
             );
         }
         let image = paint::render_image_from_pixmap(&pixmap);
-        self.scene = Some(CachedScene { key, image });
+        self.scene = Some(CachedScene { key, image, scale: s, wg });
     }
 
     /* --------------------------------- topbar ------------------------------- */
@@ -1197,28 +1197,30 @@ impl CollageApp {
 
         let vp_bounds = self.vp_bounds.clone();
         let image = self.scene.as_ref().map(|s| s.image.clone());
+        let scene_geom = self.scene.as_ref().map(|s| (s.scale, s.wg));
         let pan = self.pan;
         let fit = self.fit;
         let zoom = self.zoom;
-        let wg = self.world_geometry(scale);
 
         let scene_canvas = canvas(
             move |_bounds, _window, _cx| {},
             move |bounds, (), window, _cx| {
                 vp_bounds.set(bounds);
                 let Some(image) = image.clone() else { return };
+                let Some((scene_s, scene_wg)) = scene_geom else { return };
                 let s = fit * zoom;
-                let sw = BG_W * s + SHELL_MARGIN * 2.0;
-                let sh = BG_H * s + SHELL_MARGIN * 2.0;
-                let ox =
-                    bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0 + pan.x.as_f32()
-                        - (wg.pad_left + sw / 2.0);
-                let oy =
-                    bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0 + pan.y.as_f32()
-                        - (wg.pad_top + sh / 2.0);
+                let k = s / scene_s;
+                let ox = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0
+                    + pan.x.as_f32()
+                    - BG_W * s / 2.0
+                    - (scene_wg.pad_left + SHELL_MARGIN) * k;
+                let oy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0
+                    + pan.y.as_f32()
+                    - BG_H * s / 2.0
+                    - (scene_wg.pad_top + SHELL_MARGIN) * k;
                 let dest = Bounds {
                     origin: point(px(ox), px(oy)),
-                    size: size(px(wg.world_w), px(wg.world_h)),
+                    size: size(px(scene_wg.world_w * k), px(scene_wg.world_h * k)),
                 };
                 let _ = window.paint_image(dest, dest, Corners::default(), image, 0, false);
             },

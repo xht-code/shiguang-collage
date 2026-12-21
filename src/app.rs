@@ -147,6 +147,8 @@ pub struct AnimState {
 pub struct CachedScene {
     pub key: u64,
     pub image: Arc<RenderImage>,
+    pub scale: f32,
+    pub wg: WorldGeom,
 }
 
 #[derive(Clone, Copy, Debug)]
