@@ -22,6 +22,8 @@ pub const RIGHT_W: f32 = 320.0;
 pub const STAGE_PAD_X: f32 = 16.0;
 pub const STAGE_PAD_TOP: f32 = 54.0;
 pub const STAGE_PAD_BOTTOM: f32 = 52.0;
+pub const MIN_ZOOM: f32 = 0.6;
+pub const MAX_ZOOM: f32 = 3.0;
 
 pub struct PhotoAsset {
     pub name: String,
@@ -374,6 +376,8 @@ pub struct CollageApp {
     pub zooming: bool,
     pub last_zoom_event: Instant,
     pub scene: Option<CachedScene>,
+    pub scene_job: Option<u64>,
+    pub scene_job_seq: u64,
     pub bg_scaled_cache: Option<(u64, u32, u32, Arc<Pixmap>)>,
     pub toasts: Vec<Toast>,
     pub toast_seq: u64,
@@ -458,6 +462,8 @@ impl CollageApp {
             zooming: false,
             last_zoom_event: Instant::now(),
             scene: None,
+            scene_job: None,
+            scene_job_seq: 0,
             bg_scaled_cache: None,
             toasts: Vec::new(),
             toast_seq: 0,
@@ -1324,7 +1330,7 @@ impl CollageApp {
     }
 
     pub fn set_zoom(&mut self, value: f32, cx: &mut Context<Self>) {
-        let next = ((value * 1000.0).round() / 1000.0).clamp(0.6, 1.8);
+        let next = ((value * 1000.0).round() / 1000.0).clamp(MIN_ZOOM, MAX_ZOOM);
         if (next - self.zoom).abs() < 0.0005 {
             return;
         }

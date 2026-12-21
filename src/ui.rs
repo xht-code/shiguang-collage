@@ -8,6 +8,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use tiny_skia::Pixmap;
 
 use crate::app::*;
 use crate::model::*;
@@ -31,6 +32,141 @@ pub const ACCENT_WASH: u32 = 0xfaf1ec;
 pub const SAGE: u32 = 0x8ca588;
 pub const DANGER: u32 = 0xa54637;
 
+struct OwnedPhoto {
+    pixmap: Arc<Pixmap>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rot: f32,
+    style: crate::model::Style,
+}
+
+struct OwnedOverlay {
+    show_guides: bool,
+    selected: Option<Item>,
+    hover: Option<Item>,
+    active_corner: Option<usize>,
+    rotating: bool,
+    guide_v: Option<f32>,
+    guide_h: Option<f32>,
+    quiet: bool,
+    insert: InsertRect,
+}
+
+struct SceneJob {
+    seq: u64,
+    key: u64,
+    s: f32,
+    wg: WorldGeom,
+    shell_w_px: u32,
+    shell_h_px: u32,
+    origin_x: f32,
+    origin_y: f32,
+    unit: f32,
+    dpr_eff: f32,
+    page: DocCanvas,
+    frame_id: u64,
+    frame_art: Option<FrameArt>,
+    cached_bg: Option<(u64, u32, u32, Arc<Pixmap>)>,
+    photos: Vec<OwnedPhoto>,
+    clip: bool,
+    insert: InsertRect,
+    overlay: Option<OwnedOverlay>,
+    editor_overlay: Option<(InsertRect, Option<usize>, Option<usize>)>,
+}
+
+struct SceneJobOutput {
+    seq: u64,
+    key: u64,
+    s: f32,
+    wg: WorldGeom,
+    image: Arc<RenderImage>,
+    bg_cache: Option<(u64, u32, u32, Arc<Pixmap>)>,
+}
+
+fn run_scene_job(job: SceneJob) -> SceneJobOutput {
+    let page = job.page;
+    let (doc_w, doc_h) = page.pixel_size(job.unit);
+    let bg_cache = job.frame_art.as_ref().map(|art| {
+        let reuse = job
+            .cached_bg
+            .as_ref()
+            .filter(|(fid, w, h, _)| *fid == job.frame_id && *w == doc_w && *h == doc_h);
+        let pixmap = match reuse {
+            Some((_, _, _, p)) => Arc::clone(p),
+            None => Arc::new(paint::scale_frame(&art.pixmap, doc_w, doc_h)),
+        };
+        (job.frame_id, doc_w, doc_h, pixmap)
+    });
+    let scaled_frame = job.frame_art.as_ref().and_then(|art| {
+        bg_cache.as_ref().map(|(_, _, _, p)| FrameArt {
+            pixmap: Arc::clone(p),
+            cutout: art.cutout,
+        })
+    });
+    let photos: Vec<PlacedPhoto<'_>> = job
+        .photos
+        .iter()
+        .map(|p| PlacedPhoto {
+            photo: p.pixmap.as_ref(),
+            x: p.x,
+            y: p.y,
+            w: p.w,
+            h: p.h,
+            rot: p.rot,
+            style: p.style,
+        })
+        .collect();
+    let overlay = job.overlay.as_ref().map(|o| OverlayState {
+        show_guides: o.show_guides,
+        selected: o.selected.as_ref(),
+        hover: o.hover.as_ref(),
+        active_corner: o.active_corner,
+        rotating: o.rotating,
+        guide_v: o.guide_v,
+        guide_h: o.guide_h,
+        quiet: o.quiet,
+        insert: o.insert,
+    });
+    let mut pixmap = paint::render_shell(
+        job.shell_w_px,
+        job.shell_h_px,
+        job.origin_x,
+        job.origin_y,
+        job.unit,
+        job.dpr_eff,
+        page,
+        scaled_frame.as_ref(),
+        &photos,
+        job.clip,
+        job.insert,
+        overlay.as_ref(),
+    );
+    if let Some((rect, active_handle, hover_handle)) = job.editor_overlay {
+        paint::paint_insert_editor(
+            &mut pixmap,
+            job.origin_x,
+            job.origin_y,
+            job.unit,
+            job.dpr_eff,
+            page,
+            rect,
+            active_handle,
+            hover_handle,
+        );
+    }
+    let image = paint::render_image_from_pixmap(&pixmap);
+    SceneJobOutput {
+        seq: job.seq,
+        key: job.key,
+        s: job.s,
+        wg: job.wg,
+        image,
+        bg_cache,
+    }
+}
+
 impl CollageApp {
     /* ------------------------------ frame prep ----------------------------- */
 
@@ -53,7 +189,7 @@ impl CollageApp {
                     .update(cx, |s, cx| s.set_value(name, window, cx));
             }
         }
-        self.ensure_scene(window.scale_factor());
+        self.ensure_scene(window.scale_factor(), cx);
         self.auto_sync_ui(window, cx);
     }
 
@@ -179,18 +315,10 @@ impl CollageApp {
         mix_f!(self.batch.rot);
         mix!(self.batch.shadow);
         mix!(self.batch.clip_to_frame);
-        mix!(self.bg_scaled_cache_rev());
         h
     }
 
-    fn bg_scaled_cache_rev(&self) -> u64 {
-        match &self.bg_scaled_cache {
-            Some((_, w, h, _)) => (*w as u64) << 32 | *h as u64,
-            None => 0,
-        }
-    }
-
-    pub fn ensure_scene(&mut self, dpr: f32) {
+    pub fn ensure_scene(&mut self, dpr: f32, cx: &mut Context<Self>) {
         if self.zooming && self.scene.is_some() {
             return;
         }
@@ -212,7 +340,6 @@ impl CollageApp {
         let s = self.fit * self.zoom;
         let unit = s * dpr_eff;
         let wg = self.world_geometry(s);
-        let margin_px = SHELL_MARGIN * dpr_eff;
         let shell_w_px = ((wg.world_w * dpr_eff).round().max(1.0)) as u32;
         let shell_h_px = ((wg.world_h * dpr_eff).round().max(1.0)) as u32;
         let origin_x = (wg.pad_left + SHELL_MARGIN) * dpr_eff;
@@ -225,21 +352,12 @@ impl CollageApp {
             Some(ed) => Some(ed.art.clone()),
             None => self.active_frame_art(),
         };
-        if let Some(art) = frame_art.as_ref() {
-            let need_bg = match &self.bg_scaled_cache {
-                Some((fid, w, h, _)) => *fid != frame_id || *w != doc_w || *h != doc_h,
-                None => true,
-            };
-            if need_bg {
-                let scaled = paint::scale_frame(&art.pixmap, doc_w, doc_h);
-                self.bg_scaled_cache = Some((frame_id, doc_w, doc_h, Arc::new(scaled)));
-            }
-        } else {
-            self.bg_scaled_cache = None;
-        }
         let key = self.scene_key(dpr_eff);
         if let Some(scene) = &self.scene {
             if scene.key == key {
+                if self.scene_job.take().is_some() {
+                    self.scene_job_seq += 1;
+                }
                 return;
             }
         }
@@ -267,6 +385,125 @@ impl CollageApp {
         } else {
             (self.active_insert(), self.frame_clip_active(), None)
         };
+
+        // Settled (non-interactive) redraws run off the UI thread so high-zoom renders
+        // never freeze the window; the previous bitmap stays on screen (GPU-stretched)
+        // until the fresh one is swapped in.
+        if self.scene.is_some() && !interacting {
+            if self.scene_job.is_some() {
+                return;
+            }
+            let mut photos: Vec<OwnedPhoto> = Vec::new();
+            if !editor_waiting_for_insert && self.mode == Mode::Collage {
+                for it in &self.items {
+                    if let Some(asset) = self.assets.get(&it.id) {
+                        let (x, y, w, h, rot) = self.display_geom(it);
+                        photos.push(OwnedPhoto {
+                            pixmap: Arc::clone(&asset.proxy),
+                            x,
+                            y,
+                            w,
+                            h,
+                            rot,
+                            style: it.style(),
+                        });
+                    }
+                }
+            } else if !editor_waiting_for_insert {
+                let (bx, by, bw, bh) = batch_geometry(&self.batch, insert);
+                if let Some((id, pix)) = &self.batch_preview {
+                    if Some(*id) == self.batch_selected {
+                        photos.push(OwnedPhoto {
+                            pixmap: Arc::clone(pix),
+                            x: bx,
+                            y: by,
+                            w: bw,
+                            h: bh,
+                            rot: self.batch.rot,
+                            style: batch_style(&self.batch),
+                        });
+                    }
+                }
+            }
+            let overlay = if self.mode == Mode::Batch || self.frame_editor.is_some() {
+                None
+            } else {
+                let hover_item = self
+                    .hover_id
+                    .and_then(|id| self.items.iter().find(|it| it.id == id).cloned());
+                Some(OwnedOverlay {
+                    show_guides: self.show_guides,
+                    selected: self.selected().cloned(),
+                    hover: hover_item,
+                    active_corner: None,
+                    rotating: false,
+                    guide_v: None,
+                    guide_h: None,
+                    quiet: false,
+                    insert,
+                })
+            };
+            self.scene_job_seq += 1;
+            self.scene_job = Some(key);
+            let job = SceneJob {
+                seq: self.scene_job_seq,
+                key,
+                s,
+                wg,
+                shell_w_px,
+                shell_h_px,
+                origin_x,
+                origin_y,
+                unit,
+                dpr_eff,
+                page,
+                frame_id,
+                frame_art,
+                cached_bg: self.bg_scaled_cache.clone(),
+                photos,
+                clip,
+                insert,
+                overlay,
+                editor_overlay,
+            };
+            cx.spawn(async move |this, cx| {
+                let out = cx
+                    .background_executor()
+                    .spawn(async move { run_scene_job(job) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.scene_job_seq != out.seq {
+                        return;
+                    }
+                    app.scene_job = None;
+                    app.bg_scaled_cache = out.bg_cache;
+                    app.scene = Some(CachedScene {
+                        key: out.key,
+                        image: out.image,
+                        scale: out.s,
+                        wg: out.wg,
+                    });
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.scene_job = None;
+        self.scene_job_seq += 1;
+        if let Some(art) = frame_art.as_ref() {
+            let need_bg = match &self.bg_scaled_cache {
+                Some((fid, w, h, _)) => *fid != frame_id || *w != doc_w || *h != doc_h,
+                None => true,
+            };
+            if need_bg {
+                let scaled = paint::scale_frame(&art.pixmap, doc_w, doc_h);
+                self.bg_scaled_cache = Some((frame_id, doc_w, doc_h, Arc::new(scaled)));
+            }
+        } else {
+            self.bg_scaled_cache = None;
+        }
 
         let mut pixmap = {
             let scaled_frame = frame_art.as_ref().and_then(|art| {
@@ -336,7 +573,6 @@ impl CollageApp {
                 shell_h_px,
                 origin_x,
                 origin_y,
-                margin_px,
                 unit,
                 dpr_eff,
                 page,
@@ -1319,6 +1555,19 @@ impl CollageApp {
         let fit = self.fit;
         let zoom = self.zoom;
 
+        let card_x = (self.vp_size.0 - shell_w) / 2.0 + pan.x.as_f32() + SHELL_MARGIN;
+        let card_y = (self.vp_size.1 - shell_h) / 2.0 + pan.y.as_f32() + SHELL_MARGIN;
+        let card_shadow = div()
+            .absolute()
+            .left(px(card_x))
+            .top(px(card_y))
+            .w(px(page.w * scale))
+            .h(px(page.h * scale))
+            .rounded(px(4.))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(11.), rgba_a(0x3e2718, 0.40).into()).blur_radius(px(11.)),
+            ]);
+
         let scene_canvas = canvas(
             move |_bounds, _window, _cx| {},
             move |bounds, (), window, _cx| {
@@ -1446,7 +1695,7 @@ impl CollageApp {
                         IconName::Minus,
                         None,
                         false,
-                        self.zoom <= 0.6001,
+                        self.zoom <= MIN_ZOOM + 0.0001,
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.set_zoom(this.zoom - 0.1, cx);
                         }),
@@ -1465,7 +1714,7 @@ impl CollageApp {
                         IconName::Plus,
                         None,
                         false,
-                        self.zoom >= 1.7999,
+                        self.zoom >= MAX_ZOOM - 0.0001,
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.set_zoom(this.zoom + 0.1, cx);
                         }),
@@ -1664,6 +1913,7 @@ impl CollageApp {
                 linear_color_stop(rgb(0xfbf6ef), 0.0),
                 linear_color_stop(rgb(0xefe4d6), 1.0),
             ))
+            .child(card_shadow)
             .child(scene_canvas);
 
         if !in_batch && !editing {

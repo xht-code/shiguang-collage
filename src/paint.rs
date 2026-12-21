@@ -55,24 +55,117 @@ pub fn premultiply_rgba(img: &RgbaImage) -> Pixmap {
     Pixmap::from_vec(data, IntSize::from_wh(w, h).unwrap()).unwrap()
 }
 
+/// 16-bit fixed-point bilinear tap positions for mapping `src_len` onto `dst_len`.
+fn lerp_taps(src_len: usize, dst_len: usize) -> Vec<(usize, usize, u32)> {
+    let mut taps = Vec::with_capacity(dst_len);
+    let scale = dst_len as f32 / src_len.max(1) as f32;
+    let last = src_len.saturating_sub(1) as f32;
+    for i in 0..dst_len {
+        let p = ((i as f32 + 0.5) / scale - 0.5).clamp(0.0, last);
+        let i0 = p.floor() as usize;
+        let i1 = (i0 + 1).min(src_len.saturating_sub(1));
+        let w = ((p - i0 as f32) * 65536.0).round() as u32;
+        taps.push((i0, i1, w));
+    }
+    taps
+}
+
+/// Separable bilinear resize on premultiplied RGBA, matching pixel-center sampling.
 fn draw_scaled(src: &Pixmap, tw: u32, th: u32) -> Pixmap {
-    let tw = tw.max(1);
-    let th = th.max(1);
-    let mut dst = Pixmap::new(tw, th).unwrap();
-    let sx = tw as f32 / src.width() as f32;
-    let sy = th as f32 / src.height() as f32;
-    dst.draw_pixmap(
-        0,
-        0,
-        src.as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        },
-        Transform::from_scale(sx, sy),
-        None,
-    );
+    let tw = tw.max(1) as usize;
+    let th = th.max(1) as usize;
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let sdata = src.data();
+    let xt = lerp_taps(sw, tw);
+    let mut tmp = vec![0u8; tw * sh * 4];
+    for y in 0..sh {
+        let srow = &sdata[y * sw * 4..(y + 1) * sw * 4];
+        let trow = &mut tmp[y * tw * 4..(y + 1) * tw * 4];
+        for (x, &(i0, i1, f)) in xt.iter().enumerate() {
+            let p0 = &srow[i0 * 4..i0 * 4 + 4];
+            let p1 = &srow[i1 * 4..i1 * 4 + 4];
+            let o = x * 4;
+            let g = 65536 - f;
+            for c in 0..4 {
+                let v = p0[c] as u32 * g + p1[c] as u32 * f;
+                trow[o + c] = ((v + 32768) >> 16) as u8;
+            }
+        }
+    }
+    let mut dst = Pixmap::new(tw as u32, th as u32).unwrap();
+    let ddata = dst.data_mut();
+    let yt = lerp_taps(sh, th);
+    let row = tw * 4;
+    for (y, &(j0, j1, f)) in yt.iter().enumerate() {
+        let r0 = &tmp[j0 * row..(j0 + 1) * row];
+        let r1 = &tmp[j1 * row..(j1 + 1) * row];
+        let drow = &mut ddata[y * row..(y + 1) * row];
+        let g = 65536 - f;
+        for i in 0..row {
+            let v = r0[i] as u32 * g + r1[i] as u32 * f;
+            drow[i] = ((v + 32768) >> 16) as u8;
+        }
+    }
     dst
+}
+
+/// Fills a rect with opaque white (premultiplied RGBA 0xFFFFFFFF).
+fn fill_rect_white(canvas: &mut Pixmap, x: i32, y: i32, w: u32, h: u32) {
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+    let xs = x.max(0);
+    let xe = (x + w as i32).min(cw);
+    let ys = y.max(0);
+    let ye = (y + h as i32).min(ch);
+    if xs >= xe || ys >= ye {
+        return;
+    }
+    let stride = cw as usize * 4;
+    let data = canvas.data_mut();
+    for gy in ys..ye {
+        let start = gy as usize * stride + xs as usize * 4;
+        data[start..start + (xe - xs) as usize * 4].fill(0xFF);
+    }
+}
+
+/// Source-over blit of a premultiplied pixmap at an integer offset.
+fn blit_premul_src_over(canvas: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32) {
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+    let xs = dx.max(0);
+    let xe = (dx + src.width() as i32).min(cw);
+    let ys = dy.max(0);
+    let ye = (dy + src.height() as i32).min(ch);
+    if xs >= xe || ys >= ye {
+        return;
+    }
+    let count = (xe - xs) as usize;
+    let sstride = src.width() as usize * 4;
+    let cstride = cw as usize * 4;
+    let sdata = src.data();
+    let ddata = canvas.data_mut();
+    for gy in ys..ye {
+        let sy = (gy - dy) as usize;
+        let sx0 = (xs - dx) as usize;
+        let srow = &sdata[sy * sstride + sx0 * 4..sy * sstride + (sx0 + count) * 4];
+        let doff = gy as usize * cstride + xs as usize * 4;
+        let drow = &mut ddata[doff..doff + count * 4];
+        for (sp, dp) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+            let a = sp[3] as u32;
+            if a == 255 {
+                dp.copy_from_slice(sp);
+            } else if a != 0 {
+                let inv = 255 - a;
+                for c in 0..3 {
+                    let v = sp[c] as u32 + (dp[c] as u32 * inv + 127) / 255;
+                    dp[c] = v.min(255) as u8;
+                }
+                let v = a + (dp[3] as u32 * inv + 127) / 255;
+                dp[3] = v.min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Resize with progressive halving so large downscales stay smooth.
@@ -168,6 +261,21 @@ fn make_soft_shadow(
     rgb: (f32, f32, f32),
     alpha: f32,
 ) -> Pixmap {
+    let (small, tw, th) = soft_shadow_small(wpx, hpx, rpx, pad, sigma_px, dy_px, rgb, alpha);
+    draw_scaled(&small, tw, th)
+}
+
+/// Quarter-resolution blurred shadow plate plus its full target size.
+fn soft_shadow_small(
+    wpx: u32,
+    hpx: u32,
+    rpx: f32,
+    pad: u32,
+    sigma_px: f32,
+    dy_px: f32,
+    rgb: (f32, f32, f32),
+    alpha: f32,
+) -> (Pixmap, u32, u32) {
     let tw = wpx + pad * 2;
     let th = hpx + pad * 2;
     let k = 4usize;
@@ -204,19 +312,7 @@ fn make_soft_shadow(
         data[i * 4 + 3] = (a * 255.0).round() as u8;
     }
     let small = Pixmap::from_vec(data, IntSize::from_wh(mw as u32, mh as u32).unwrap()).unwrap();
-    let mut out = Pixmap::new(tw, th).unwrap();
-    out.draw_pixmap(
-        0,
-        0,
-        small.as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        },
-        Transform::from_scale(tw as f32 / mw as f32, th as f32 / mh as f32),
-        None,
-    );
-    out
+    (small, tw, th)
 }
 
 /// Soft drop shadow (rgba(74,46,28,0.28), blur 30, offset-y 13) rasterized at 1/4 scale then blurred.
@@ -903,14 +999,13 @@ pub fn paint_insert_editor(
     }
 }
 
-/// Full preview frame: shell background + document (bg → photos → frame) + overlay.
+/// Full preview frame: document (bg → photos → frame) + overlay, on a transparent margin.
 #[allow(clippy::too_many_arguments)]
 pub fn render_shell(
     shell_w: u32,
     shell_h: u32,
     origin_x: f32,
     origin_y: f32,
-    shell_margin_px: f32,
     unit: f32,
     dpr: f32,
     page: DocCanvas,
@@ -925,54 +1020,18 @@ pub fn render_shell(
     let ox = origin_x.round();
     let oy = origin_y.round();
 
-    // Soft card shadow under the artwork (baked into the transparent margin around it).
-    let pad = shell_margin_px.floor() as u32;
-    if pad > 0 {
-        let shadow = make_soft_shadow(
-            doc_w,
-            doc_h,
-            4.0 * dpr,
-            pad,
-            11.0 * dpr,
-            11.0 * dpr,
-            (62.0 / 255.0, 39.0 / 255.0, 24.0 / 255.0),
-            0.40,
-        );
-        canvas.draw_pixmap(
-            (ox - pad as f32) as i32,
-            (oy - pad as f32) as i32,
-            shadow.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
-        );
-    }
+    let oxi = ox as i32;
+    let oyi = oy as i32;
 
     // White card under the artwork so any transparent frame pixels resolve to white.
-    let mut blank = Pixmap::new(doc_w.max(1), doc_h.max(1)).unwrap();
-    blank.fill(color(255, 255, 255, 1.0));
-    canvas.draw_pixmap(
-        ox as i32,
-        oy as i32,
-        blank.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
+    fill_rect_white(&mut canvas, oxi, oyi, doc_w, doc_h);
     if let Some(frame) = scaled_frame {
         if frame.cutout || !clip_to_frame {
-            canvas.draw_pixmap(
-                ox as i32,
-                oy as i32,
-                (*frame.pixmap).as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            blit_premul_src_over(&mut canvas, &frame.pixmap, oxi, oyi);
         }
     }
 
-    let mask = if clip_to_frame {
+    let mask = if clip_to_frame && !photos.is_empty() {
         insert_mask_with_origin(shell_w, shell_h, ox, oy, unit, insert)
     } else {
         None
@@ -997,21 +1056,14 @@ pub fn render_shell(
         if let Some(frame) = scaled_frame {
             if frame.cutout {
                 if !photos.is_empty() {
-                    canvas.draw_pixmap(
-                        ox as i32,
-                        oy as i32,
-                        (*frame.pixmap).as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
+                    blit_premul_src_over(&mut canvas, &frame.pixmap, oxi, oyi);
                 }
             } else if let Some(outer) =
                 outside_insert_mask_with_origin(shell_w, shell_h, ox, oy, unit, insert, page)
             {
                 canvas.draw_pixmap(
-                    ox as i32,
-                    oy as i32,
+                    oxi,
+                    oyi,
                     (*frame.pixmap).as_ref(),
                     &PixmapPaint::default(),
                     Transform::identity(),
@@ -1073,10 +1125,19 @@ fn outside_insert_mask_with_origin(
 pub fn render_image_from_pixmap(p: &Pixmap) -> Arc<RenderImage> {
     let w = p.width();
     let h = p.height();
-    let src = p.clone().take_demultiplied();
-    let mut data = Vec::with_capacity((w * h * 4) as usize);
-    for px in src.chunks_exact(4) {
-        data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    let src = p.data();
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for (dst, px) in data.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = px[3] as u32;
+        if a == 255 {
+            dst.copy_from_slice(&[px[2], px[1], px[0], 255]);
+        } else if a != 0 {
+            let demul = |c: u8| (c as u32 * 255 + a / 2) / a;
+            dst[0] = demul(px[2]).min(255) as u8;
+            dst[1] = demul(px[1]).min(255) as u8;
+            dst[2] = demul(px[0]).min(255) as u8;
+            dst[3] = a as u8;
+        }
     }
     let buf =
         image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, data).expect("pixel buffer");
@@ -1462,6 +1523,146 @@ mod tests {
         FrameArt {
             pixmap: Arc::new(crate::app::load_bg_pixmap()),
             cutout: true,
+        }
+    }
+
+    fn check_shell_against_reference(page: DocCanvas, cutout: bool) {
+        let s = 0.2f32;
+        let dpr = 1.0f32;
+        let unit = s * dpr;
+        let shell_w = ((page.w * s + 80.0) * dpr).round() as u32;
+        let shell_h = ((page.h * s + 80.0) * dpr).round() as u32;
+        let origin = 40.0 * dpr;
+        let (doc_w, doc_h) = page.pixel_size(unit);
+        let art = bg();
+        let frame = FrameArt {
+            pixmap: Arc::new(scale_frame(&art.pixmap, doc_w, doc_h)),
+            cutout,
+        };
+        let fast = render_shell(
+            shell_w,
+            shell_h,
+            origin,
+            origin,
+            unit,
+            dpr,
+            page,
+            Some(&frame),
+            &[],
+            true,
+            InsertRect::DEFAULT,
+            None,
+        );
+
+        let mut canvas = Pixmap::new(shell_w, shell_h).unwrap();
+        let mut blank = Pixmap::new(doc_w, doc_h).unwrap();
+        blank.fill(color(255, 255, 255, 1.0));
+        canvas.draw_pixmap(
+            origin as i32,
+            origin as i32,
+            blank.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        if cutout {
+            canvas.draw_pixmap(
+                origin as i32,
+                origin as i32,
+                (*frame.pixmap).as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        } else {
+            let outer = outside_insert_mask_with_origin(
+                shell_w,
+                shell_h,
+                origin.round(),
+                origin.round(),
+                unit,
+                InsertRect::DEFAULT,
+                page,
+            )
+            .unwrap();
+            canvas.draw_pixmap(
+                origin as i32,
+                origin as i32,
+                (*frame.pixmap).as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                Some(&outer),
+            );
+        }
+
+        assert_eq!(
+            (fast.width(), fast.height()),
+            (canvas.width(), canvas.height())
+        );
+        let mut max_diff = 0i32;
+        for (a, b) in fast
+            .data()
+            .chunks_exact(4)
+            .zip(canvas.data().chunks_exact(4))
+        {
+            for c in 0..4 {
+                max_diff = max_diff.max((a[c] as i32 - b[c] as i32).abs());
+            }
+        }
+        assert!(max_diff <= 3, "max channel diff {max_diff}");
+    }
+
+    #[test]
+    fn fast_shell_matches_reference_portrait() {
+        check_shell_against_reference(DocCanvas::PORTRAIT, true);
+    }
+
+    #[test]
+    fn fast_shell_matches_reference_landscape_opaque_frame() {
+        check_shell_against_reference(
+            DocCanvas {
+                w: 1748.0,
+                h: 1183.0,
+            },
+            false,
+        );
+    }
+
+    #[test]
+    fn fast_bilinear_matches_tiny_skia() {
+        let (sw, sh) = (64u32, 46u32);
+        let mut src = Pixmap::new(sw, sh).unwrap();
+        for y in 0..sh {
+            for x in 0..sw {
+                let a = ((x * 7 + y * 5 + 40) % 256) as u8;
+                let r = (((x * 13 + y * 3) % 256) as u8).min(a);
+                let g = (((x * 5 + y * 17 + 90) % 256) as u8).min(a);
+                let b = (((x * 11 + y * 29 + 7) % 256) as u8).min(a);
+                let idx = ((y * sw + x) * 4) as usize;
+                src.data_mut()[idx..idx + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+        for (tw, th) in [(150u32, 110u32), (27u32, 19u32)] {
+            let fast = draw_scaled(&src, tw, th);
+            let mut slow = Pixmap::new(tw, th).unwrap();
+            slow.draw_pixmap(
+                0,
+                0,
+                src.as_ref(),
+                &PixmapPaint {
+                    quality: FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                Transform::from_scale(tw as f32 / sw as f32, th as f32 / sh as f32),
+                None,
+            );
+            let mut max_diff = 0i32;
+            for (a, b) in fast.data().chunks_exact(4).zip(slow.data().chunks_exact(4)) {
+                for c in 0..4 {
+                    max_diff = max_diff.max((a[c] as i32 - b[c] as i32).abs());
+                }
+            }
+            assert!(max_diff <= 2, "{tw}x{th} max channel diff {max_diff}");
         }
     }
 
@@ -1875,7 +2076,6 @@ mod tests {
         let preview = render_shell(
             w,
             h,
-            0.0,
             0.0,
             0.0,
             scale,
