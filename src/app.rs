@@ -12,6 +12,8 @@ use tiny_skia::Pixmap;
 use crate::frames::{self, CustomFrame};
 use crate::model::*;
 use crate::paint::{self, ExportPhotoSpec, FrameArt};
+use crate::native_print;
+use crate::print::{self, FitMode, PrintPreset};
 use crate::zip::{self, ZipEntry};
 
 pub const TOPBAR_H: f32 = 64.0;
@@ -90,6 +92,17 @@ pub struct ExportUi {
     pub busy: bool,
     pub thumb: Option<Arc<RenderImage>>,
     pub progress: Option<String>,
+}
+
+pub struct PrintUi {
+    pub preset: &'static PrintPreset,
+    pub fit: FitMode,
+    pub printers: Vec<String>,
+    pub printer: Option<String>,
+    pub printer_open: bool,
+    pub copies: u32,
+    pub busy: bool,
+    pub thumb: Option<Arc<RenderImage>>,
 }
 
 pub struct Toast {
@@ -322,6 +335,7 @@ pub struct CollageApp {
     pub anim_gen: u64,
     pub importing: bool,
     pub export: Option<ExportUi>,
+    pub print: Option<PrintUi>,
     pub title_input: Entity<InputState>,
     pub export_name_input: Entity<InputState>,
     pub pos_x_input: Entity<InputState>,
@@ -401,6 +415,7 @@ impl CollageApp {
             anim_gen: 0,
             importing: false,
             export: None,
+            print: None,
             title_input,
             export_name_input,
             pos_x_input,
@@ -486,6 +501,14 @@ impl CollageApp {
 
     pub fn is_exporting(&self) -> bool {
         self.export.as_ref().map_or(false, |e| e.busy)
+    }
+
+    pub fn is_printing(&self) -> bool {
+        self.print.as_ref().map_or(false, |p| p.busy)
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.export.is_some() || self.print.is_some()
     }
 
     pub fn sync_inspector_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -640,7 +663,7 @@ impl CollageApp {
     }
 
     pub fn pick_frame_image(&mut self, cx: &mut Context<Self>) {
-        if self.importing || self.is_exporting() || self.frame_editor.is_some() {
+        if self.importing || self.modal_open() || self.frame_editor.is_some() {
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1534,7 +1557,7 @@ impl CollageApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.export.is_some() {
+        if self.modal_open() {
             return;
         }
         let to_native = self.screen_to_native(ev.position);
@@ -1661,7 +1684,7 @@ impl CollageApp {
     }
 
     pub fn on_pointer_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.export.is_some() {
+        if self.modal_open() {
             return;
         }
         let panning = matches!(
@@ -1866,7 +1889,7 @@ impl CollageApp {
     }
 
     pub fn on_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
-        if self.export.is_some() {
+        if self.modal_open() {
             return;
         }
         if ev.modifiers.secondary(cx) || ev.modifiers.control {
@@ -2364,7 +2387,11 @@ impl CollageApp {
                 this.update(cx, |app, cx| {
                     if app.batch_preview_gen == generation && app.batch_selected == Some(id) {
                         app.batch_preview = Some((id, Arc::new(pix)));
-                        cx.refresh_windows();
+                        if app.print.is_some() {
+                            app.refresh_print_preview(cx);
+                        } else {
+                            cx.refresh_windows();
+                        }
                     }
                 })
                 .ok();
@@ -2374,7 +2401,7 @@ impl CollageApp {
     }
 
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if self.importing || self.is_exporting() || self.mode == mode {
+        if self.importing || self.modal_open() || self.mode == mode {
             return;
         }
         self.finish_animation(true);
@@ -2414,43 +2441,62 @@ impl CollageApp {
             .collect()
     }
 
-    pub fn current_thumb_pixmap(&self) -> Pixmap {
-        let frame = self.active_frame_art();
+    fn batch_photo_layout(&self) -> BatchPhotoLayout {
         let insert = self.active_insert();
+        let (_, _, w, h) = batch_geometry(&self.batch, insert);
+        let (x, y) = insert.center();
+        BatchPhotoLayout {
+            x,
+            y,
+            w,
+            h,
+            rot: self.batch.rot,
+            style: batch_style(&self.batch),
+        }
+    }
+
+    pub fn current_export_specs(&self) -> (Vec<ExportPhotoSpec>, bool) {
         match self.mode {
-            Mode::Collage => paint::document_thumb(
-                frame.as_ref(),
-                &self.collage_export_specs(),
-                self.frame_clip_active(),
-                insert,
-            ),
+            Mode::Collage => (self.collage_export_specs(), self.frame_clip_active()),
             Mode::Batch => {
-                let (_, _, w, h) = batch_geometry(&self.batch, insert);
-                let (cx, cy) = insert.center();
                 let specs: Vec<ExportPhotoSpec> = match &self.batch_preview {
-                    Some((id, pix)) if Some(*id) == self.batch_selected => vec![ExportPhotoSpec {
-                        pixmap: pix.clone(),
-                        x: cx,
-                        y: cy,
-                        w,
-                        h,
-                        rot: self.batch.rot,
-                        style: batch_style(&self.batch),
-                    }],
+                    Some((id, pix)) if Some(*id) == self.batch_selected => {
+                        vec![self.batch_photo_layout().spec(pix.clone())]
+                    }
                     _ => Vec::new(),
                 };
-                paint::document_thumb(
-                    frame.as_ref(),
-                    &specs,
-                    self.batch_clip_active() && !specs.is_empty(),
-                    insert,
-                )
+                let clip = self.batch_clip_active() && !specs.is_empty();
+                (specs, clip)
             }
         }
     }
 
+    pub fn current_thumb_pixmap(&self) -> Pixmap {
+        let frame = self.active_frame_art();
+        let insert = self.active_insert();
+        let (specs, clip) = self.current_export_specs();
+        paint::document_thumb(frame.as_ref(), &specs, clip, insert)
+    }
+
+    pub fn print_preview_pixmap(&self, preset: &PrintPreset, fit: FitMode) -> Pixmap {
+        let (_, th) = preset.pixel_size();
+        let scale = 260.0 / th as f32;
+        let frame = self.active_frame_art();
+        let insert = self.active_insert();
+        let (specs, clip) = self.current_export_specs();
+        compose_print_pixmap(
+            preset,
+            fit,
+            scale,
+            frame.as_ref(),
+            &specs,
+            clip,
+            insert,
+        )
+    }
+
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_exporting() || self.frame_editor.is_some() {
+        if self.is_exporting() || self.print.is_some() || self.frame_editor.is_some() {
             return;
         }
         if self.mode == Mode::Batch && self.batch_items.is_empty() {
@@ -2587,11 +2633,186 @@ impl CollageApp {
         })
         .detach();
     }
+
+    pub fn open_print(&mut self, cx: &mut Context<Self>) {
+        if self.is_printing() || self.export.is_some() || self.frame_editor.is_some() {
+            return;
+        }
+        if self.mode == Mode::Batch {
+            if self.batch_items.is_empty() {
+                self.show_toast("请先选择文件夹或添加照片，再进行打印", true, cx);
+                return;
+            }
+            let Some(id) = self.batch_selected_item().map(|it| it.id) else {
+                self.show_toast("请先选择要打印的照片", true, cx);
+                return;
+            };
+            if self.batch_preview.as_ref().map(|(pid, _)| *pid) != Some(id) {
+                self.load_batch_preview(id, cx);
+            }
+        }
+        self.finish_animation(true);
+        let preset = &print::PRESETS[0];
+        let thumb = paint::render_image_from_pixmap(&self.print_preview_pixmap(preset, preset.fit));
+        let printers = native_print::printer_names();
+        let printer = native_print::default_printer_name()
+            .filter(|name| printers.contains(name))
+            .or_else(|| printers.first().cloned());
+        self.print = Some(PrintUi {
+            preset,
+            fit: preset.fit,
+            printers,
+            printer,
+            printer_open: false,
+            copies: 1,
+            busy: false,
+            thumb: Some(thumb),
+        });
+        cx.refresh_windows();
+    }
+
+    pub fn close_print(&mut self, cx: &mut Context<Self>) {
+        if self.is_printing() {
+            return;
+        }
+        self.print = None;
+        cx.refresh_windows();
+    }
+
+    pub fn refresh_print_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(ui) = self.print.as_ref() else {
+            return;
+        };
+        let pix = self.print_preview_pixmap(ui.preset, ui.fit);
+        let thumb = paint::render_image_from_pixmap(&pix);
+        if let Some(ui) = self.print.as_mut() {
+            ui.thumb = Some(thumb);
+        }
+        cx.refresh_windows();
+    }
+
+    fn print_job(&self) -> Option<PrintJob> {
+        let ui = self.print.as_ref()?;
+        let (specs, clip, batch) = if self.mode == Mode::Batch {
+            let item = self.batch_selected_item()?;
+            (
+                Vec::new(),
+                self.batch_clip_active(),
+                Some(BatchPrintSource {
+                    path: item.path.clone(),
+                    layout: self.batch_photo_layout(),
+                }),
+            )
+        } else {
+            let (specs, clip) = self.current_export_specs();
+            (specs, clip, None)
+        };
+        Some(PrintJob {
+            preset: ui.preset,
+            fit: ui.fit,
+            frame: self.active_frame_art(),
+            insert: self.active_insert(),
+            specs,
+            clip,
+            batch,
+        })
+    }
+
+    fn begin_print(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.print.as_mut() {
+            p.busy = true;
+        }
+        cx.refresh_windows();
+    }
+
+    pub fn confirm_native_print(&mut self, cx: &mut Context<Self>) {
+        if self.is_printing() {
+            return;
+        }
+        let Some(job) = self.print_job() else {
+            return;
+        };
+        let preset = job.preset;
+        let title = sanitize_base_name(&self.title);
+        let (printer, copies) = self
+            .print
+            .as_ref()
+            .map(|p| (p.printer.clone(), p.copies))
+            .unwrap_or((None, 1));
+        self.begin_print(cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { run_native_print(job) }).await;
+            this.update(cx, |app, cx| {
+                let outcome = match result {
+                    Ok(payload) => {
+                        native_print::print(&payload, preset, &title, printer.as_deref(), copies)
+                    }
+                    Err(err) => Err(err),
+                };
+                match outcome {
+                    Ok(msg) => {
+                        app.print = None;
+                        if !msg.is_empty() {
+                            app.show_toast(msg, false, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(p) = app.print.as_mut() {
+                            p.busy = false;
+                        }
+                        app.show_toast(err, true, cx);
+                    }
+                }
+                cx.refresh_windows();
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 enum HandleKind {
     Rotate,
     Corner(usize),
+}
+
+pub struct PrintJob {
+    pub preset: &'static PrintPreset,
+    pub fit: FitMode,
+    pub frame: Option<FrameArt>,
+    pub insert: InsertRect,
+    pub specs: Vec<ExportPhotoSpec>,
+    pub clip: bool,
+    batch: Option<BatchPrintSource>,
+}
+
+struct BatchPrintSource {
+    path: PathBuf,
+    layout: BatchPhotoLayout,
+}
+
+#[derive(Clone, Copy)]
+struct BatchPhotoLayout {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rot: f32,
+    style: crate::model::Style,
+}
+
+impl BatchPhotoLayout {
+    fn spec(&self, pixmap: Arc<Pixmap>) -> ExportPhotoSpec {
+        ExportPhotoSpec {
+            pixmap,
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            rot: self.rot,
+            style: self.style,
+        }
+    }
 }
 
 pub enum ExportJob {
@@ -2747,6 +2968,44 @@ fn run_export(job: ExportJob) -> Result<String, String> {
             ))
         }
     }
+}
+
+fn render_print_pix(job: &PrintJob) -> Pixmap {
+    compose_print_pixmap(
+        job.preset,
+        job.fit,
+        1.0,
+        job.frame.as_ref(),
+        &job.specs,
+        job.clip,
+        job.insert,
+    )
+}
+
+fn compose_print_pixmap(
+    preset: &PrintPreset,
+    fit: FitMode,
+    scale: f32,
+    frame: Option<&FrameArt>,
+    specs: &[ExportPhotoSpec],
+    clip: bool,
+    insert: InsertRect,
+) -> Pixmap {
+    let (tw, th) = preset.pixel_size();
+    let pw = (tw as f32 * scale).round().max(1.0) as u32;
+    let ph = (th as f32 * scale).round().max(1.0) as u32;
+    let inset = (preset.content_margin_px() * scale).round() as u32;
+    let doc = paint::compose_document(preset.unit(fit) * scale, frame, specs, clip, insert);
+    paint::fit_to_target(&doc, pw, ph, inset)
+}
+
+fn run_native_print(mut job: PrintJob) -> Result<Vec<u8>, String> {
+    if let Some(batch) = job.batch.take() {
+        let pix = Arc::new(decode_full_pixmap(&batch.path)?);
+        job.specs.push(batch.layout.spec(pix));
+    }
+    let pix = render_print_pix(&job);
+    native_print::payload(&pix, job.preset)
 }
 
 /* ---------------------------------- decoding ---------------------------------- */
@@ -2979,6 +3238,12 @@ impl CollageApp {
             }
             return;
         }
+        if self.print.is_some() {
+            if key == "escape" {
+                self.close_print(cx);
+            }
+            return;
+        }
         if self.any_input_focused(window, cx) {
             return;
         }
@@ -3025,6 +3290,11 @@ impl CollageApp {
         }
         if cmd && key == "s" {
             self.open_export(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if cmd && key == "p" {
+            self.open_print(cx);
             cx.stop_propagation();
             return;
         }

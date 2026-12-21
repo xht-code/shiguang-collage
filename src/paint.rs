@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 use image::{
-    ExtendedColorType, ImageEncoder, RgbaImage, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder,
+    ExtendedColorType, ImageEncoder, RgbaImage,
+    codecs::jpeg::{JpegEncoder, PixelDensity},
+    codecs::png::PngEncoder,
 };
 use tiny_skia::*;
 
@@ -1070,7 +1072,7 @@ pub fn encode_png(p: &Pixmap) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn encode_jpeg(p: &Pixmap) -> Result<Vec<u8>, String> {
+fn encode_jpeg_inner(p: &Pixmap, dpi: Option<u32>) -> Result<Vec<u8>, String> {
     let w = p.width();
     let h = p.height();
     let data = p.clone().take_demultiplied();
@@ -1080,9 +1082,58 @@ pub fn encode_jpeg(p: &Pixmap) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut out, 100);
+    if let Some(dpi) = dpi {
+        enc.set_pixel_density(PixelDensity::dpi(dpi as u16));
+    }
     enc.encode(&rgb, w, h, ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPG 编码失败：{e}"))?;
     Ok(out)
+}
+
+pub fn encode_jpeg(p: &Pixmap) -> Result<Vec<u8>, String> {
+    encode_jpeg_inner(p, None)
+}
+
+pub fn encode_jpeg_with_dpi(p: &Pixmap, dpi: u32) -> Result<Vec<u8>, String> {
+    encode_jpeg_inner(p, Some(dpi))
+}
+
+pub fn fit_to_target(src: &Pixmap, tw: u32, th: u32, inset: u32) -> Pixmap {
+    let tw = tw.max(1);
+    let th = th.max(1);
+    let inset_x = inset.min((tw - 1) / 2);
+    let inset_y = inset.min((th - 1) / 2);
+    let content = fit_to_size(src, tw - inset_x * 2, th - inset_y * 2);
+    if inset_x == 0 && inset_y == 0 {
+        return content;
+    }
+    let mut out = Pixmap::new(tw, th).unwrap();
+    out.fill(color(255, 255, 255, 1.0));
+    out.draw_pixmap(
+        inset_x as i32,
+        inset_y as i32,
+        content.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    out
+}
+
+fn fit_to_size(src: &Pixmap, tw: u32, th: u32) -> Pixmap {
+    let mut out = Pixmap::new(tw, th).unwrap();
+    out.fill(color(255, 255, 255, 1.0));
+    let x = (tw as i32 - src.width() as i32) / 2;
+    let y = (th as i32 - src.height() as i32) / 2;
+    out.draw_pixmap(
+        x,
+        y,
+        src.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    out
 }
 
 /// A fully-resolved photo for export/composition (photo pixmap + geometry in native units).
@@ -1492,6 +1543,30 @@ mod tests {
         assert_eq!(&jpg[0..2], &[0xff, 0xd8]);
         let decoded_jpg = image::load_from_memory(&jpg).unwrap().to_rgba8();
         assert_eq!(decoded_jpg.dimensions(), (doc.width(), doc.height()));
+    }
+
+    #[test]
+    fn fit_to_target_respects_inset_and_centers() {
+        let src = solid_pixmap(4, 2, 200, 80, 40);
+        let out = fit_to_target(&src, 10, 10, 2);
+        assert_eq!((out.width(), out.height()), (10, 10));
+        let corner = out.pixel(1, 1).unwrap();
+        assert_eq!(
+            (corner.red(), corner.green(), corner.blue()),
+            (255, 255, 255)
+        );
+        let center = out.pixel(4, 4).unwrap();
+        assert_eq!((center.red(), center.green(), center.blue()), (200, 80, 40));
+
+        let big = solid_pixmap(8, 4, 200, 80, 40);
+        let clipped = fit_to_target(&big, 10, 10, 2);
+        let inside = clipped.pixel(2, 4).unwrap();
+        assert_eq!((inside.red(), inside.green(), inside.blue()), (200, 80, 40));
+        let outside = clipped.pixel(8, 4).unwrap();
+        assert_eq!(
+            (outside.red(), outside.green(), outside.blue()),
+            (255, 255, 255)
+        );
     }
 
     #[test]

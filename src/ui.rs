@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,6 +12,7 @@ use gpui_kit::*;
 use crate::app::*;
 use crate::model::*;
 use crate::paint::{self, FrameArt, OverlayState, PlacedPhoto};
+use crate::print::{self, FitMode, PrintPreset};
 
 pub const PAPER: u32 = 0xf5efe6;
 pub const PANEL: u32 = 0xfbf8f2;
@@ -501,7 +503,14 @@ impl CollageApp {
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child("原尺寸 1181 × 1748 px"),
-                    ),
+                    )
+                    .child(icon_button(
+                        "open-print",
+                        IconName::Printer,
+                        16.0,
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| this.open_print(cx)),
+                    )),
             );
 
         let right = h_flex()
@@ -1619,7 +1628,7 @@ impl CollageApp {
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| this.on_scroll(ev, cx)))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _w, cx| {
-                if this.export.is_some() {
+                if this.modal_open() {
                     return;
                 }
                 let factor = (1.0 + ev.delta).clamp(0.8, 1.25);
@@ -2664,7 +2673,8 @@ impl CollageApp {
 
     /* ------------------------------ export modal ---------------------------- */
 
-    fn export_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn export_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let dialog_max_h = (window.viewport_size().height.as_f32() - 44.0).min(824.0);
         let Some(export) = self.export.as_ref() else {
             return div().into_any_element();
         };
@@ -2851,44 +2861,18 @@ impl CollageApp {
             format!("{} · {} · {} × {} px", format.label(), format.spec(), w, h)
         };
 
+        let header = modal_header(
+            if in_batch { "BATCH EXPORT" } else { "EXPORT" },
+            if in_batch { "批量导出作品" } else { "导出作品" },
+            if in_batch {
+                "按统一设置逐张生成成品，每张照片各自输出一张，原图像素渲染。"
+            } else {
+                "按原始像素逐层渲染，所见即所得。"
+            },
+        );
+
         let mut dialog_children = v_flex().gap(px(0.)).w_full();
         dialog_children = dialog_children
-            .child(
-                v_flex()
-                    .gap(px(0.))
-                    .pr(px(34.))
-                    .child(
-                        div()
-                            .mb(px(2.))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(14.))
-                            .text_color(rgb(ACCENT))
-                            .child(if in_batch { "BATCH EXPORT" } else { "EXPORT" }),
-                    )
-                    .child(
-                        div()
-                            .mb(px(4.))
-                            .font_family("Songti SC")
-                            .text_size(px(24.))
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(32.))
-                            .text_color(rgb(INK))
-                            .child(if in_batch { "批量导出作品" } else { "导出作品" }),
-                    )
-                    .child(
-                        div()
-                            .mb(px(16.))
-                            .text_size(px(12.))
-                            .line_height(px(19.))
-                            .text_color(rgb(MUTED))
-                            .child(if in_batch {
-                                "按统一设置逐张生成成品，每张照片各自输出一张，原图像素渲染。"
-                            } else {
-                                "按原始像素逐层渲染，所见即所得。"
-                            }),
-                    ),
-            )
             .child(
                 h_flex()
                     .gap(px(13.))
@@ -3075,133 +3059,513 @@ impl CollageApp {
                         )
                     }),
             )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(12.))
-                    .mt(px(17.))
-                    .pt(px(16.))
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .w_full()
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_start()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(Icon::new(IconName::Info).size(px(14.)).text_color(rgb(0xa18d7e)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(10.5))
-                                    .line_height(px(15.8))
-                                    .text_color(rgb(MUTED))
-                                    .child(spec_text),
-                            ),
+            .child(modal_footer(
+                busy,
+                spec_text,
+                "cancel-export",
+                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    if !this.is_exporting() {
+                        this.close_export(cx);
+                    }
+                }),
+                {
+                    let label = if busy {
+                        export.progress.clone().unwrap_or_else(|| "正在生成…".into())
+                    } else if in_batch && count > 1 {
+                        format!("导出 {} 张", count)
+                    } else {
+                        format!("导出 {}", format.label())
+                    };
+                    btn_primary(
+                        "confirm-export",
+                        Some(IconName::Download),
+                        label,
+                        38.0,
+                        16.0,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| this.confirm_export(cx)),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .flex_none()
-                            .child(
-                                div()
-                                    .id("cancel-export")
-                                    .h(px(38.))
-                                    .px(px(16.))
-                                    .flex_none()
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .when(!busy, |el| el.hover(|s| s.bg(rgb(0xf3ebe1)).border_color(rgb(LINE_STRONG))))
-                                    .when(busy, |el| el.opacity(0.6))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(INK_SOFT))
-                                    .child("取消")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        if !this.is_exporting() {
-                                            this.close_export(cx);
-                                        }
-                                    })),
-                            )
-                            .child({
-                                let label = if busy {
-                                    export.progress.clone().unwrap_or_else(|| "正在生成…".into())
-                                } else if in_batch && count > 1 {
-                                    format!("导出 {} 张", count)
-                                } else {
-                                    format!("导出 {}", format.label())
-                                };
-                                btn_primary(
-                                    "confirm-export",
-                                    Some(IconName::Download),
-                                    label,
-                                    38.0,
-                                    16.0,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| this.confirm_export(cx)),
-                                )
-                                .when(busy, |el| el.opacity(0.6))
-                            }),
-                    ),
-            );
+                    .when(busy, |el| el.opacity(0.6))
+                    .into_any_element()
+                },
+            ));
 
-        div()
-            .id("export-backdrop")
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .size_full()
+        modal_shell(
+            "export-backdrop",
+            "export-dialog",
+            "close-export",
+            dialog_max_h,
+            header,
+            dialog_children,
+            cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_export(cx)),
+            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                if !this.is_exporting() {
+                    this.close_export(cx);
+                }
+            }),
+        )
+    }
+
+    fn print_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let dialog_max_h = (window.viewport_size().height.as_f32() - 44.0).min(824.0);
+        let Some(ui) = self.print.as_ref() else {
+            return div().into_any_element();
+        };
+        let preset = ui.preset;
+        let fit = ui.fit;
+        let busy = ui.busy;
+        let (tw, th) = preset.pixel_size();
+        let preview_h = 210.0;
+        let preview_w = preview_h * tw as f32 / th as f32;
+        let safe = (preset.safe_px() / th as f32 * preview_h).min(preview_h / 4.0);
+
+        let preset_card = |p: &'static PrintPreset, cx: &mut Context<Self>| {
+            let active = preset.id == p.id;
+            let (w, h) = p.pixel_size();
+            h_flex()
+                .id(SharedString::from(format!("print-preset-{}", p.id)))
+                .h(px(44.))
+                .gap(px(10.))
+                .items_center()
+                .w_full()
+                .px(px(12.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(if active { rgb(ACCENT) } else { rgb(LINE) })
+                .bg(if active { rgb(ACCENT_WASH) } else { rgb(PANEL_STRONG) })
+                .cursor_pointer()
+                .when(!active, |el| el.hover(|s| s.border_color(rgb(0xcfbaaa))))
+                .child(
+                    div()
+                        .size(px(8.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .bg(if active { rgb(ACCENT) } else { rgb(0xd9cbbd) }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK))
+                        .child(p.name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} × {} px", w, h)),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    if let Some(ui) = this.print.as_mut() {
+                        if !ui.busy {
+                            ui.preset = p;
+                            ui.fit = p.fit;
+                        }
+                    }
+                    this.refresh_print_preview(cx);
+                }))
+        };
+
+        let fit_btn = |mode: FitMode, cx: &mut Context<Self>| {
+            let active = fit == mode;
+            div()
+                .id(SharedString::from(format!("print-fit-{:?}", mode)))
+                .flex_1()
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .when(active, |el| el.bg(rgb(PANEL_STRONG)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active { rgb(ACCENT_DEEP) } else { rgb(INK_SOFT) })
+                        .child(mode.label()),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    if let Some(ui) = this.print.as_mut() {
+                        if !ui.busy {
+                            ui.fit = mode;
+                        }
+                    }
+                    this.refresh_print_preview(cx);
+                }))
+        };
+
+        let spec_text = format!(
+            "{} × {} mm · {} dpi · {} × {} px · {}",
+            preset.paper_mm.0,
+            preset.paper_mm.1,
+            preset.dpi,
+            tw,
+            th,
+            if preset.borderless { "无边框" } else { "有边距" }
+        );
+
+        let mut preset_cards: Vec<Stateful<Div>> = Vec::new();
+        for p in print::PRESETS {
+            preset_cards.push(preset_card(p, cx));
+        }
+
+        let mut printer_options: Vec<Stateful<Div>> = Vec::new();
+        for (i, name) in ui.printers.iter().enumerate() {
+            let selected = ui.printer.as_deref() == Some(name.as_str());
+            let value = name.clone();
+            printer_options.push(
+                div()
+                    .id(SharedString::from(format!("print-printer-{}", i)))
+                    .h(px(34.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if selected { rgb(ACCENT) } else { rgb(LINE) })
+                    .bg(if selected { rgb(ACCENT_WASH) } else { rgb(PANEL_STRONG) })
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected { rgb(ACCENT_DEEP) } else { rgb(INK_SOFT) })
+                    .child(value.clone())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        if let Some(p) = this.print.as_mut() {
+                            if !p.busy {
+                                p.printer = Some(value.clone());
+                                p.printer_open = false;
+                            }
+                        }
+                        cx.refresh_windows();
+                    })),
+            );
+        }
+
+        let printer_popup = v_flex()
+            .id("print-printer-popup")
             .occlude()
-            .bg(rgba_a(0x2d1f17, 0.46))
+            .w(px(381.))
+            .gap(px(5.))
+            .p(px(6.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL_STRONG))
+            .children(printer_options);
+
+        let printer_trigger = div()
+            .id("print-printer-toggle")
+            .h(px(38.))
+            .px(px(12.))
+            .gap(px(8.))
+            .w_full()
             .flex()
             .items_center()
-            .justify_center()
-            .p(px(22.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_export(cx)),
+            .justify_between()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL_STRONG))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK))
+                    .child(ui.printer.clone().unwrap_or_else(|| "系统默认打印机".into())),
+            )
+            .when(!ui.printers.is_empty(), |el| {
+                el.cursor_pointer().child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(px(13.))
+                        .text_color(rgb(MUTED)),
+                )
+            });
+
+        let printer_popover = gpui_kit::base::Popover::new("print-printer-popover")
+            .flex_1()
+            .min_w(px(0.))
+            .offset(px(6.))
+            .open(ui.printer_open && !ui.printers.is_empty())
+            .on_open_change(window.listener_for(&cx.entity(), |this, open: &bool, _w, cx| {
+                if let Some(p) = this.print.as_mut() {
+                    if !p.printers.is_empty() && !p.busy {
+                        p.printer_open = *open;
+                    }
+                }
+                cx.refresh_windows();
+            }))
+            .trigger_with(move |_, _, _| printer_trigger.into_any_element())
+            .content(move |_, _, _| printer_popup);
+
+        let copies_control = h_flex()
+            .h(px(38.))
+            .flex_none()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL_STRONG))
+            .child(
+                div()
+                    .id("print-copies-minus")
+                    .w(px(34.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(ui.copies <= 1, |el| el.opacity(0.4))
+                    .child(Icon::new(IconName::Minus).size(px(12.)).text_color(rgb(INK_SOFT)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        if let Some(p) = this.print.as_mut() {
+                            if !p.busy {
+                                p.copies = p.copies.saturating_sub(1).max(1);
+                            }
+                        }
+                        cx.refresh_windows();
+                    })),
             )
             .child(
                 div()
-                    .id("export-dialog")
-                    .relative()
-                    .w(px(542.))
-                    .max_h(px(824.))
-                    .overflow_y_scroll()
-                    .pt(px(26.))
-                    .px(px(26.))
-                    .pb(px(22.))
-                    .rounded(px(22.))
-                    .bg(rgb(PANEL))
+                    .w(px(30.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK))
+                    .child(ui.copies.to_string()),
+            )
+            .child(
+                div()
+                    .id("print-copies-plus")
+                    .w(px(34.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(ui.copies >= 10, |el| el.opacity(0.4))
+                    .child(Icon::new(IconName::Plus).size(px(12.)).text_color(rgb(INK_SOFT)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        if let Some(p) = this.print.as_mut() {
+                            if !p.busy {
+                                p.copies = (p.copies + 1).min(10);
+                            }
+                        }
+                        cx.refresh_windows();
+                    })),
+            );
+
+        let header = modal_header(
+            "PRINT",
+            "打印预览",
+            "按相纸规格生成精确像素并写入 DPI 元数据的打印文件。",
+        );
+
+        let mut dialog_children = v_flex().gap(px(0.)).w_full();
+        dialog_children = dialog_children
+            .child(
+                h_flex()
+                    .gap(px(16.))
+                    .items_center()
+                    .mb(px(16.))
+                    .py(px(12.))
+                    .px(px(14.))
+                    .w_full()
+                    .rounded(px(14.))
+                    .bg(rgb(PANEL_STRONG))
                     .border_1()
-                    .border_color(rgba_a(0xffffff, 0.65))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .border_color(rgb(LINE))
                     .child(
                         div()
-                            .absolute()
-                            .top(px(16.))
-                            .right(px(16.))
-                            .child(icon_button(
-                                "close-export",
-                                IconName::X,
-                                15.0,
-                                true,
-                                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    if !this.is_exporting() {
-                                        this.close_export(cx);
-                                    }
-                                }),
-                            )),
+                            .relative()
+                            .w(px(preview_w))
+                            .h(px(preview_h))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .overflow_hidden()
+                            .bg(rgb(0xffffff))
+                            .when_some(ui.thumb.clone(), |el, thumb| {
+                                el.child(img(thumb).size_full())
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(safe))
+                                    .left(px(safe))
+                                    .w(px((preview_w - safe * 2.0).max(0.0)))
+                                    .h(px((preview_h - safe * 2.0).max(0.0)))
+                                    .border_1()
+                                    .border_color(rgba_a(ACCENT, 0.5)),
+                            ),
                     )
-                    .child(dialog_children),
+                    .child(
+                        v_flex()
+                            .gap(px(5.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .line_height(px(14.))
+                                    .text_color(rgb(MUTED))
+                                    .child("纸张规格"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Songti SC")
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .line_height(px(23.))
+                                    .text_color(rgb(INK))
+                                    .child(preset.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(spec_text),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .px(px(7.))
+                                    .h(px(20.))
+                                    .flex_none()
+                                    .rounded(px(6.))
+                                    .bg(rgb(ACCENT_SOFT))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT_DEEP))
+                                    .child(if preset.exact() {
+                                        "1:1 原生像素"
+                                    } else {
+                                        "按比例适配"
+                                    }),
+                            ),
+                    ),
             )
-            .into_any_element()
+            .child(
+                v_flex()
+                    .gap(px(0.))
+                    .mb(px(14.))
+                    .child(
+                        div()
+                            .mb(px(7.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(16.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("打印格式"),
+                    )
+                    .child(v_flex().gap(px(6.)).w_full().children(preset_cards)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(0.))
+                    .mb(px(14.))
+                    .child(
+                        div()
+                            .mb(px(7.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(16.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("适配方式"),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(4.))
+                            .gap(px(5.))
+                            .w_full()
+                            .rounded(px(12.))
+                            .bg(rgb(0xf0e7dc))
+                            .child(fit_btn(FitMode::Exact, cx))
+                            .child(fit_btn(FitMode::Contain, cx))
+                            .child(fit_btn(FitMode::Cover, cx)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(0.))
+                    .mb(px(14.))
+                    .child(
+                        div()
+                            .mb(px(7.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(16.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("打印机与份数"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(9.))
+                            .w_full()
+                            .items_center()
+                            .child(printer_popover)
+                            .child(copies_control),
+                    ),
+            )
+            .child(modal_footer(
+                busy,
+                format!("{} dpi · {}", preset.dpi, fit.label()),
+                "cancel-print",
+                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    if !this.is_printing() {
+                        this.close_print(cx);
+                    }
+                }),
+                {
+                    let label = if busy {
+                        "正在生成…".to_string()
+                    } else {
+                        "打印".to_string()
+                    };
+                    btn_primary(
+                        "confirm-native-print",
+                        Some(IconName::Printer),
+                        label,
+                        38.0,
+                        16.0,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| this.confirm_native_print(cx)),
+                    )
+                    .when(busy, |el| el.opacity(0.6))
+                    .into_any_element()
+                },
+            ));
+
+        modal_shell(
+            "print-backdrop",
+            "print-dialog",
+            "close-print",
+            dialog_max_h,
+            header,
+            dialog_children,
+            cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_print(cx)),
+            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                if !this.is_printing() {
+                    this.close_print(cx);
+                }
+            }),
+        )
     }
 
     fn toasts(&self) -> impl IntoElement + use<> {
@@ -3272,6 +3636,168 @@ fn section_heading(title: &'static str) -> impl IntoElement + use<> {
             .text_color(rgb(INK))
             .child(title),
     )
+}
+
+fn modal_header(
+    eyebrow: &'static str,
+    title: &'static str,
+    description: &'static str,
+) -> impl IntoElement + use<> {
+    v_flex()
+        .gap(px(0.))
+        .px(px(26.))
+        .pr(px(60.))
+        .child(
+            div()
+                .mb(px(2.))
+                .text_size(px(9.5))
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(14.))
+                .text_color(rgb(ACCENT))
+                .child(eyebrow),
+        )
+        .child(
+            div()
+                .mb(px(4.))
+                .font_family("Songti SC")
+                .text_size(px(24.))
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(32.))
+                .text_color(rgb(INK))
+                .child(title),
+        )
+        .child(
+            div()
+                .mb(px(16.))
+                .text_size(px(12.))
+                .line_height(px(19.))
+                .text_color(rgb(MUTED))
+                .child(description),
+        )
+}
+
+fn modal_shell(
+    backdrop_id: &'static str,
+    dialog_id: &'static str,
+    close_id: &'static str,
+    max_h: f32,
+    header: impl IntoElement + 'static,
+    body: impl IntoElement + 'static,
+    on_backdrop_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(backdrop_id)
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full()
+        .occlude()
+        .bg(rgba_a(0x2d1f17, 0.46))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(22.))
+        .on_mouse_down(MouseButton::Left, on_backdrop_down)
+        .child(
+            div()
+                .id(dialog_id)
+                .relative()
+                .w(px(542.))
+                .max_h(px(max_h))
+                .flex()
+                .flex_col()
+                .pt(px(26.))
+                .pb(px(22.))
+                .rounded(px(22.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgba_a(0xffffff, 0.65))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(16.))
+                        .right(px(16.))
+                        .child(icon_button(close_id, IconName::X, 15.0, true, on_close)),
+                )
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scrollbar()
+                        .px(px(26.))
+                        .child(body),
+                ),
+        )
+        .into_any_element()
+}
+
+fn modal_footer(
+    busy: bool,
+    info: String,
+    cancel_id: &'static str,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    primary: AnyElement,
+) -> AnyElement {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .gap(px(12.))
+        .mt(px(17.))
+        .pt(px(16.))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .w_full()
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_start()
+                .flex_1()
+                .min_w(px(0.))
+                .child(Icon::new(IconName::Info).size(px(14.)).text_color(rgb(0xa18d7e)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .line_height(px(15.8))
+                        .text_color(rgb(MUTED))
+                        .child(info),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .flex_none()
+                .child(
+                    div()
+                        .id(cancel_id)
+                        .h(px(38.))
+                        .px(px(16.))
+                        .flex_none()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(!busy, |el| {
+                            el.hover(|s| {
+                                s.bg(rgb(0xf3ebe1)).border_color(rgb(LINE_STRONG))
+                            })
+                        })
+                        .when(busy, |el| el.opacity(0.6))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_SOFT))
+                        .child("取消")
+                        .on_click(on_cancel),
+                )
+                .child(primary),
+        )
+        .into_any_element()
 }
 
 fn paint_bar(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, color: Rgba) {
@@ -3699,7 +4225,9 @@ impl Render for CollageApp {
         let stage = self.stage(cx);
         let right = self.right_panel(cx);
         let has_export = self.export.is_some();
-        let modal = self.export_modal(cx);
+        let has_print = self.print.is_some();
+        let modal = self.export_modal(window, cx);
+        let print_modal = self.print_modal(window, cx);
         let toasts = self.toasts();
 
         div()
@@ -3720,7 +4248,7 @@ impl Render for CollageApp {
                 cx.listener(|this, ev: &KeyUpEvent, window, cx| this.on_key_up(ev, window, cx)),
             )
             .on_drop(cx.listener(|this, path: &PathBuf, _window, cx| {
-                if !this.importing && !this.is_exporting() {
+                if !this.importing && !this.modal_open() {
                     this.start_import(vec![path.clone()], false, cx);
                 }
             }))
@@ -3735,6 +4263,7 @@ impl Render for CollageApp {
                     .child(right),
             )
             .when(has_export, |el| el.child(modal))
+            .when(has_print, |el| el.child(print_modal))
             .child(toasts)
     }
 }

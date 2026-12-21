@@ -1,10 +1,15 @@
 mod app;
 mod frames;
 mod model;
+mod native_print;
 mod paint;
+#[cfg(any(not(target_os = "macos"), test))]
+mod pdf;
+mod print;
 mod ui;
 mod zip;
 
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -72,7 +77,19 @@ fn main() {
                 theme.button_primary_foreground = rgb(0xfff9f2).into();
                 theme.radius = px(8.0);
                 theme.radius_lg = px(12.0);
+                theme.scrollbar = theme.transparent;
+                theme.scrollbar_thumb = rgb(0xc9b3a2).into();
+                theme.scrollbar_thumb_hover = rgb(ACCENT).into();
             });
+            Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx);
+            let base = gpui_kit::base::Theme::global_mut(cx);
+            let scrollbar = std::mem::take(&mut base.scrollbar);
+            let styles = scrollbar
+                .styles()
+                .clone()
+                .thumb(|s| s.width(px(6.)))
+                .track_active(|s| s.border_color(hsla(0., 0., 0., 0.)));
+            base.scrollbar = scrollbar.with_styles(styles);
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(872.0)), cx);
             let options = WindowOptions {
