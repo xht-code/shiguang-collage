@@ -1,6 +1,6 @@
 [package]
 name = "shiguang-collage"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "拾光拼贴 · Collage Studio — Rust + GPUI + GPUI Kit desktop app"
 

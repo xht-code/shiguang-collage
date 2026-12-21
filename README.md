@@ -69,9 +69,9 @@ python3 scripts/gen_icons.py      # 由 src/ 下 1024px 母版生成 icns / ico 
 
 产物位于 `target/package/`：
 
-- macOS Apple Silicon：`拾光拼贴_<版本>_aarch64.dmg`，例如 `拾光拼贴_0.1.3_aarch64.dmg`。
-- macOS Intel：`拾光拼贴_<版本>_x64.dmg`，例如 `拾光拼贴_0.1.3_x64.dmg`。
-- Windows：`shiguang-collage_<版本>_<架构>-setup.exe`，例如 `shiguang-collage_0.1.3_x64-setup.exe`。
+- macOS Apple Silicon：`拾光拼贴_<版本>_aarch64.dmg`，例如 `拾光拼贴_0.1.4_aarch64.dmg`。
+- macOS Intel：`拾光拼贴_<版本>_x64.dmg`，例如 `拾光拼贴_0.1.4_x64.dmg`。
+- Windows：`shiguang-collage_<版本>_<架构>-setup.exe`，例如 `shiguang-collage_0.1.4_x64-setup.exe`。
 
 DMG 需在 macOS 上打包，EXE 需在 Windows 上打包；打包配置、应用图标和安装器图标见 `Cargo.toml` 的 `[package.metadata.packager]`。命令默认生成未签名安装包，正式分发前请配置对应的代码签名与公证。
 
@@ -80,8 +80,8 @@ DMG 需在 macOS 上打包，EXE 需在 Windows 上打包；打包配置、应�
 推送到 `v*` 标签或手动运行 **Package installers** 工作流，会在 `macos-15`（Apple Silicon）上分别原生构建 Apple Silicon DMG、交叉编译 Intel DMG，并在 Windows runner 上打包 NSIS 安装程序，上传为构建产物。工作流不运行测试，并缓存 Rust 构建、`cargo-packager` 本体及打包器下载的 NSIS/DMG 工具。
 
 ```bash
-git tag v0.1.3
-git push origin v0.1.3
+git tag v0.1.4
+git push origin v0.1.4
 ```
 
 也可在 GitHub 的 Actions 页面手动触发 `workflow_dispatch`，从该次运行的 Artifacts 下载 `shiguang-collage-macos-arm64-dmg`、`shiguang-collage-macos-intel-dmg` 和 `shiguang-collage-windows-exe`。
