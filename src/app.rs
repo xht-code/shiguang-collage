@@ -3156,18 +3156,27 @@ fn run_export(job: ExportJob) -> Result<String, String> {
 }
 
 fn render_print_pix(job: &PrintJob) -> Pixmap {
+    let (tw, th) = job.preset.oriented_pixel_size(job.canvas);
+    let ss = if tw as u64 * th as u64 * 4 <= 16_000_000 {
+        2.0
+    } else {
+        1.0
+    };
     let hi = compose_print_pixmap(
         job.preset,
         job.fit,
-        2.0,
+        ss,
         job.canvas,
         job.frame.as_ref(),
         &job.specs,
         job.clip,
         job.insert,
     );
-    let (tw, th) = job.preset.oriented_pixel_size(job.canvas);
-    paint::resize_pixmap(&hi, tw, th)
+    if ss > 1.0 {
+        paint::resize_pixmap(&hi, tw, th)
+    } else {
+        hi
+    }
 }
 
 fn compose_print_pixmap(
@@ -3192,6 +3201,9 @@ fn compose_print_pixmap(
         clip,
         insert,
     );
+    if inset == 0 && doc.width() == pw && doc.height() == ph {
+        return doc;
+    }
     paint::fit_to_target(&doc, pw, ph, inset)
 }
 

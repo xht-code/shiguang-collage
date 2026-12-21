@@ -240,7 +240,7 @@ struct Tile {
 }
 
 /// Bakes cover-crop, flip, rounded corners, border and shadow into a small tile.
-fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32) -> Tile {
+fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32, preshrink: bool) -> Tile {
     let wpx = ((w.abs() * ppu).round() as u32).max(1);
     let hpx = ((h.abs() * ppu).round() as u32).max(1);
     let radius = style.radius.max(0.0).min(w.abs() / 2.0).min(h.abs() / 2.0);
@@ -274,7 +274,7 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32) -> Tile {
     let nh = photo.height() as f32;
     if nw > 0.0 && nh > 0.0 {
         let cover0 = (wpx as f32 / nw).max(hpx as f32 / nh);
-        let pre = if cover0 < 0.5 {
+        let pre = if preshrink && cover0 < 0.5 {
             let pw = ((nw * cover0 * 2.0).ceil() as u32).max(wpx * 2);
             let ph = ((nh * cover0 * 2.0).ceil() as u32).max(hpx * 2);
             Some(resize_pixmap(photo, pw, ph))
@@ -364,11 +364,12 @@ fn draw_photo(
     ppu: f32,
     origin: (f32, f32),
     mask: Option<&Mask>,
+    preshrink: bool,
 ) {
     if w.abs() < 0.01 || h.abs() < 0.01 {
         return;
     }
-    let tile = build_tile(photo, w, h, style, ppu);
+    let tile = build_tile(photo, w, h, style, ppu, preshrink);
     let rad = rot.to_radians();
     let (sin, cos) = rad.sin_cos();
     let cx = origin.0 + x * ppu;
@@ -479,6 +480,7 @@ pub fn render_document(
             unit,
             (0.0, 0.0),
             mask.as_ref(),
+            true,
         );
     }
     if clip_to_frame {
@@ -988,6 +990,7 @@ pub fn render_shell(
             unit,
             (origin_x, origin_y),
             mask.as_ref(),
+            false,
         );
     }
     if clip_to_frame {
