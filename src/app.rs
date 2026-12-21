@@ -426,10 +426,7 @@ impl CollageApp {
             margin: DEFAULT_MARGIN,
             clip_to_frame: true,
             show_guides: true,
-            zoom: std::env::var("FRAMELY_ZOOM")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1.0),
+            zoom: 1.0,
             pan: point(px(0.0), px(0.0)),
             fit: 0.4,
             vp_size: (600.0, 600.0),
