@@ -108,8 +108,19 @@ jobs:
             echo "未找到安装包产物" >&2
             exit 1
           fi
+          renamed=()
+          for file in "${files[@]}"; do
+            target="dist/shiguang-collage_${TAG#v}_${file##*_}"
+            if [ "$file" != "$target" ]; then
+              mv "$file" "$target"
+            fi
+            renamed+=("$target")
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
+            while IFS= read -r name; do
+              gh release delete-asset "$TAG" "$name" -y
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name' | grep -E '^_[0-9].*\.(dmg|exe)$' || true)
+            gh release upload "$TAG" "${renamed[@]}" --clobber
           else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes
+            gh release create "$TAG" "${renamed[@]}" --title "$TAG" --generate-notes
           fi
