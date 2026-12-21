@@ -1,0 +1,74 @@
+name: Warm package caches
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - scripts/package.py
+      - .github/workflows/package.yml
+      - .github/workflows/warm-cache.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: Warm ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: dmg
+            rust-cache-key: package-shiguang-collage-macos-arm64-dmg
+            packager-cache: ~/Library/Caches/.cargo-packager
+            command: python3 scripts/package.py dmg
+          - os: macos-15
+            target: dmg-intel
+            rust-cache-key: package-shiguang-collage-macos-intel-dmg-arm64-host-v1
+            packager-cache: ~/Library/Caches/.cargo-packager
+            command: python3 scripts/package.py dmg --arch x64
+          - os: windows-latest
+            target: exe
+            rust-cache-key: package-shiguang-collage-windows-exe
+            packager-cache: ~/AppData/Local/.cargo-packager
+            command: python scripts/package.py exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Intel cross-compilation target
+        if: matrix.target == 'dmg-intel'
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust-cache-key }}
+
+      - name: Cache cargo-packager
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/package-tools
+            ${{ matrix.packager-cache }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-packager-0.11.8-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-packager-
+
+      - name: Build installer
+        run: ${{ matrix.command }}

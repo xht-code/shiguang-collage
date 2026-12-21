@@ -58,6 +58,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rust-cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Cache cargo-packager
         uses: actions/cache@v6
