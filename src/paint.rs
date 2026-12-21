@@ -273,6 +273,17 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32) -> Tile {
     let nw = photo.width() as f32;
     let nh = photo.height() as f32;
     if nw > 0.0 && nh > 0.0 {
+        let cover0 = (wpx as f32 / nw).max(hpx as f32 / nh);
+        let pre = if cover0 < 0.5 {
+            let pw = ((nw * cover0 * 2.0).ceil() as u32).max(wpx * 2);
+            let ph = ((nh * cover0 * 2.0).ceil() as u32).max(hpx * 2);
+            Some(resize_pixmap(photo, pw, ph))
+        } else {
+            None
+        };
+        let src = pre.as_ref().unwrap_or(photo);
+        let nw = src.width() as f32;
+        let nh = src.height() as f32;
         let cover = (wpx as f32 / nw).max(hpx as f32 / nh);
         let dw = nw * cover;
         let dh = nh * cover;
@@ -286,7 +297,7 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32) -> Tile {
         scratch.draw_pixmap(
             0,
             0,
-            photo.as_ref(),
+            src.as_ref(),
             &PixmapPaint {
                 quality: FilterQuality::Bilinear,
                 ..Default::default()

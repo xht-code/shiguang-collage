@@ -3156,16 +3156,18 @@ fn run_export(job: ExportJob) -> Result<String, String> {
 }
 
 fn render_print_pix(job: &PrintJob) -> Pixmap {
-    compose_print_pixmap(
+    let hi = compose_print_pixmap(
         job.preset,
         job.fit,
-        1.0,
+        2.0,
         job.canvas,
         job.frame.as_ref(),
         &job.specs,
         job.clip,
         job.insert,
-    )
+    );
+    let (tw, th) = job.preset.oriented_pixel_size(job.canvas);
+    paint::resize_pixmap(&hi, tw, th)
 }
 
 fn compose_print_pixmap(
