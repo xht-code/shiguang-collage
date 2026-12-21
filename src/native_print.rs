@@ -1,8 +1,9 @@
 use tiny_skia::Pixmap;
 
+use crate::model::DocCanvas;
 use crate::print::PrintPreset;
 
-pub fn payload(pix: &Pixmap, preset: &PrintPreset) -> Result<Vec<u8>, String> {
+pub fn payload(pix: &Pixmap, preset: &PrintPreset, _canvas: DocCanvas) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "macos")]
     {
         crate::paint::encode_jpeg_with_dpi(pix, preset.dpi)
@@ -10,7 +11,7 @@ pub fn payload(pix: &Pixmap, preset: &PrintPreset) -> Result<Vec<u8>, String> {
     #[cfg(not(target_os = "macos"))]
     {
         let jpeg = crate::paint::encode_jpeg_with_dpi(pix, preset.dpi)?;
-        let (pw, ph) = preset.page_pt();
+        let (pw, ph) = preset.oriented_page_pt(_canvas);
         Ok(crate::pdf::single_image_pdf(
             &jpeg,
             pix.width(),
@@ -86,16 +87,17 @@ pub fn default_printer_name() -> Option<String> {
 pub fn print(
     data: &[u8],
     preset: &PrintPreset,
+    canvas: DocCanvas,
     _title: &str,
     printer: Option<&str>,
     copies: u32,
 ) -> Result<String, String> {
     use objc2::{AnyThread as _, MainThreadMarker, MainThreadOnly as _};
     use objc2_app_kit::{
-        NSImage, NSImageScaling, NSImageView, NSPrintCopies, NSPrintInfo, NSPrintOperation,
-        NSPrinter,
+        NSImage, NSImageScaling, NSImageView, NSPaperOrientation, NSPrintCopies, NSPrintInfo,
+        NSPrintOperation, NSPrinter,
     };
-    use objc2_foundation::{NSData, NSNumber, NSPoint, NSRect, NSString, NSSize};
+    use objc2_foundation::{NSData, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return Err("打印需要在主线程运行".into());
@@ -104,7 +106,7 @@ pub fn print(
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &bytes) else {
         return Err("打印图像解码失败".into());
     };
-    let (pw, ph) = preset.page_pt();
+    let (pw, ph) = preset.oriented_page_pt(canvas);
     let size = NSSize::new(pw as f64, ph as f64);
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
     let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
@@ -113,7 +115,13 @@ pub fn print(
 
     let info = NSPrintInfo::init(NSPrintInfo::alloc());
     info.setUpPrintOperationDefaultValues();
-    info.setPaperSize(size);
+    // AppKit expects the paper size in portrait orientation; landscape output is requested
+    // through the orientation flag so printer paper matching stays intact.
+    let (paper_w, paper_h) = preset.page_pt();
+    info.setPaperSize(NSSize::new(paper_w as f64, paper_h as f64));
+    if canvas.is_landscape() {
+        info.setOrientation(NSPaperOrientation::Landscape);
+    }
     info.setLeftMargin(0.0);
     info.setRightMargin(0.0);
     info.setTopMargin(0.0);
@@ -147,6 +155,7 @@ pub fn print(
 pub fn print(
     data: &[u8],
     preset: &PrintPreset,
+    _canvas: DocCanvas,
     title: &str,
     printer: Option<&str>,
     copies: u32,
@@ -157,7 +166,11 @@ pub fn print(
     let base = sanitize_base_name(title);
     let name = format!(
         "{}-{}.pdf",
-        if base.is_empty() { "打印作品" } else { &base },
+        if base.is_empty() {
+            "打印作品"
+        } else {
+            &base
+        },
         preset.id
     );
     let path = std::env::temp_dir().join(name);

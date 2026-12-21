@@ -4,6 +4,53 @@ use crate::frames::CustomFrame;
 
 pub const BG_W: f32 = 1181.0;
 pub const BG_H: f32 = 1748.0;
+/// Document canvas in native units. Long side is `BG_H`; orientation and aspect follow the
+/// active frame artwork so landscape frames produce a landscape canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DocCanvas {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl DocCanvas {
+    pub const PORTRAIT: DocCanvas = DocCanvas { w: BG_W, h: BG_H };
+    pub const MIN_SHORT_SIDE: f32 = 320.0;
+
+    pub fn for_frame(fw: u32, fh: u32) -> DocCanvas {
+        if fw == 0 || fh == 0 {
+            return Self::PORTRAIT;
+        }
+        let (fw, fh) = (fw as f32, fh as f32);
+        let short = (BG_H * fw.min(fh) / fw.max(fh))
+            .round()
+            .clamp(Self::MIN_SHORT_SIDE, BG_H);
+        if fw >= fh {
+            DocCanvas { w: BG_H, h: short }
+        } else {
+            DocCanvas { w: short, h: BG_H }
+        }
+    }
+
+    pub fn is_landscape(self) -> bool {
+        self.w > self.h
+    }
+
+    pub fn full(self) -> InsertRect {
+        InsertRect {
+            x: 0.0,
+            y: 0.0,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub fn pixel_size(self, scale: f32) -> (u32, u32) {
+        (
+            ((self.w * scale).round().max(1.0)) as u32,
+            ((self.h * scale).round().max(1.0)) as u32,
+        )
+    }
+}
 pub const SAFE_X: f32 = 97.0;
 pub const SAFE_Y: f32 = 109.0;
 pub const SAFE_W: f32 = 993.0;
@@ -100,6 +147,7 @@ pub struct InsertRect {
 }
 
 impl InsertRect {
+    #[cfg(test)]
     pub const FULL: InsertRect = InsertRect {
         x: 0.0,
         y: 0.0,
@@ -130,19 +178,27 @@ impl InsertRect {
     }
 
     /// Clamps the rect into the canvas while keeping a usable minimum size.
-    pub fn normalized(self) -> Self {
+    pub fn normalized(self, canvas: DocCanvas) -> Self {
         let w = clamp(
             if self.w.is_finite() { self.w } else { SAFE_W },
             MIN_INSERT_SIDE,
-            BG_W,
+            canvas.w.max(MIN_INSERT_SIDE),
         );
         let h = clamp(
             if self.h.is_finite() { self.h } else { SAFE_H },
             MIN_INSERT_SIDE,
-            BG_H,
+            canvas.h.max(MIN_INSERT_SIDE),
         );
-        let x = clamp(if self.x.is_finite() { self.x } else { 0.0 }, 0.0, BG_W - w);
-        let y = clamp(if self.y.is_finite() { self.y } else { 0.0 }, 0.0, BG_H - h);
+        let x = clamp(
+            if self.x.is_finite() { self.x } else { 0.0 },
+            0.0,
+            (canvas.w - w).max(0.0),
+        );
+        let y = clamp(
+            if self.y.is_finite() { self.y } else { 0.0 },
+            0.0,
+            (canvas.h - h).max(0.0),
+        );
         Self { x, y, w, h }
     }
 }
@@ -155,44 +211,79 @@ pub enum FrameChoice {
 }
 
 /// Moves the insert rect with the pointer grabbing at offset (off_x, off_y) from its origin.
-pub fn move_insert_rect(start: InsertRect, off_x: f32, off_y: f32, nx: f32, ny: f32) -> InsertRect {
+pub fn move_insert_rect(
+    start: InsertRect,
+    off_x: f32,
+    off_y: f32,
+    nx: f32,
+    ny: f32,
+    canvas: DocCanvas,
+) -> InsertRect {
     InsertRect {
-        x: round2(clamp(nx - off_x, 0.0, BG_W - start.w)),
-        y: round2(clamp(ny - off_y, 0.0, BG_H - start.h)),
+        x: round2(clamp(nx - off_x, 0.0, (canvas.w - start.w).max(0.0))),
+        y: round2(clamp(ny - off_y, 0.0, (canvas.h - start.h).max(0.0))),
         w: start.w,
         h: start.h,
     }
 }
 
+/// Writes layout targets into items (positions, sizes, rotation and cell styling).
+pub fn apply_targets(items: &mut [Item], targets: &[LayoutTarget]) {
+    for (it, t) in items.iter_mut().zip(targets.iter()) {
+        it.x = t.x;
+        it.y = t.y;
+        it.w = t.w;
+        it.h = t.h;
+        it.rot = t.rot;
+        it.base_w = t.w;
+        it.base_h = t.h;
+        it.border = t.border;
+        it.radius = t.radius;
+        it.shadow = t.shadow;
+    }
+}
+
 /// Builds an insert rect from a drag between two canvas-native points, enforcing the minimum size.
-pub fn draw_insert_rect(origin_x: f32, origin_y: f32, nx: f32, ny: f32) -> InsertRect {
-    let left = origin_x.min(nx).clamp(0.0, BG_W);
-    let right = origin_x.max(nx).clamp(0.0, BG_W);
-    let top = origin_y.min(ny).clamp(0.0, BG_H);
-    let bottom = origin_y.max(ny).clamp(0.0, BG_H);
+pub fn draw_insert_rect(
+    origin_x: f32,
+    origin_y: f32,
+    nx: f32,
+    ny: f32,
+    canvas: DocCanvas,
+) -> InsertRect {
+    let left = origin_x.min(nx).clamp(0.0, canvas.w);
+    let right = origin_x.max(nx).clamp(0.0, canvas.w);
+    let top = origin_y.min(ny).clamp(0.0, canvas.h);
+    let bottom = origin_y.max(ny).clamp(0.0, canvas.h);
     InsertRect {
         x: left,
         y: top,
         w: (right - left).max(MIN_INSERT_SIDE),
         h: (bottom - top).max(MIN_INSERT_SIDE),
     }
-    .normalized()
+    .normalized(canvas)
 }
 
 /// Resizes the insert rect by dragging `handle` (index into `FRAME_HANDLES`) to (nx, ny).
-pub fn resize_insert_rect(start: InsertRect, handle: usize, nx: f32, ny: f32) -> InsertRect {
+pub fn resize_insert_rect(
+    start: InsertRect,
+    handle: usize,
+    nx: f32,
+    ny: f32,
+    canvas: DocCanvas,
+) -> InsertRect {
     let signs = FRAME_HANDLES[handle.min(FRAME_HANDLES.len() - 1)];
     let (mut left, mut top, mut right, mut bottom) =
         (start.x, start.y, start.right(), start.bottom());
     if signs[0] < 0.0 {
         left = clamp(nx, 0.0, right - MIN_INSERT_SIDE);
     } else if signs[0] > 0.0 {
-        right = clamp(nx, left + MIN_INSERT_SIDE, BG_W);
+        right = clamp(nx, left + MIN_INSERT_SIDE, canvas.w);
     }
     if signs[1] < 0.0 {
         top = clamp(ny, 0.0, bottom - MIN_INSERT_SIDE);
     } else if signs[1] > 0.0 {
-        bottom = clamp(ny, top + MIN_INSERT_SIDE, BG_H);
+        bottom = clamp(ny, top + MIN_INSERT_SIDE, canvas.h);
     }
     InsertRect {
         x: round2(left),
@@ -1005,7 +1096,7 @@ mod tests {
             w: 5000.0,
             h: 10.0,
         }
-        .normalized();
+        .normalized(DocCanvas::PORTRAIT);
         assert_eq!(r.x, 0.0);
         assert_eq!(r.w, BG_W);
         assert_eq!(r.h, MIN_INSERT_SIDE);
@@ -1016,9 +1107,55 @@ mod tests {
             w: f32::NAN,
             h: -3.0,
         }
-        .normalized();
+        .normalized(DocCanvas::PORTRAIT);
         assert!(fallback.x.is_finite() && fallback.y.is_finite());
         assert_eq!(fallback.h, MIN_INSERT_SIDE);
+    }
+
+    #[test]
+    fn canvas_follows_frame_artwork_orientation_and_aspect() {
+        assert_eq!(DocCanvas::for_frame(1181, 1748), DocCanvas::PORTRAIT);
+        assert!(!DocCanvas::PORTRAIT.is_landscape());
+        // Landscape 1085×734 artwork → 1748×1183 canvas.
+        let wide = DocCanvas::for_frame(1085, 734);
+        assert!(wide.is_landscape());
+        assert_eq!((wide.w, wide.h), (BG_H, 1183.0));
+        // Square artwork → square canvas.
+        let square = DocCanvas::for_frame(500, 500);
+        assert_eq!((square.w, square.h), (BG_H, BG_H));
+        // Portrait 4:5 artwork keeps a portrait canvas with matching aspect.
+        let tall = DocCanvas::for_frame(800, 1000);
+        assert_eq!((tall.w, tall.h), (1398.0, BG_H));
+        // Extremely wide artwork clamps the short side.
+        assert_eq!(
+            DocCanvas::for_frame(10000, 100).h,
+            DocCanvas::MIN_SHORT_SIDE
+        );
+        // Fallback for empty dimensions.
+        assert_eq!(DocCanvas::for_frame(0, 100), DocCanvas::PORTRAIT);
+
+        let landscape = wide.full();
+        assert_eq!(
+            (landscape.x, landscape.y, landscape.w, landscape.h),
+            (0.0, 0.0, 1748.0, 1183.0)
+        );
+        assert_eq!(wide.pixel_size(2.0), (3496, 2366));
+
+        // Insert rect helpers clamp against the active canvas.
+        let loose = InsertRect {
+            x: 1500.0,
+            y: 900.0,
+            w: 500.0,
+            h: 500.0,
+        }
+        .normalized(wide);
+        assert_eq!((loose.x + loose.w, loose.y + loose.h), (1748.0, 1183.0));
+        let drawn = draw_insert_rect(100.0, 100.0, 5000.0, 5000.0, wide);
+        assert_eq!((drawn.w, drawn.h), (1648.0, 1083.0));
+        let moved = move_insert_rect(drawn, 0.0, 0.0, 5000.0, 5000.0, wide);
+        assert_eq!((moved.x, moved.y), (100.0, 100.0));
+        let resized = resize_insert_rect(moved, 2, 5000.0, 5000.0, wide);
+        assert_eq!((resized.right(), resized.bottom()), (1748.0, 1183.0));
     }
 
     #[test]
@@ -1289,64 +1426,70 @@ mod tests {
             h: 500.0,
         };
         // Move with grab offset (10, 20): pointer at (210, 320) keeps rect at (200, 300).
-        let moved = move_insert_rect(start, 10.0, 20.0, 210.0, 320.0);
+        let moved = move_insert_rect(start, 10.0, 20.0, 210.0, 320.0, DocCanvas::PORTRAIT);
         assert_eq!((moved.x, moved.y), (200.0, 300.0));
         assert_eq!((moved.w, moved.h), (400.0, 500.0));
         // Moving past any edge clamps so the rect stays on the canvas.
-        let clamped = move_insert_rect(start, 0.0, 0.0, -500.0, 5000.0);
+        let clamped = move_insert_rect(start, 0.0, 0.0, -500.0, 5000.0, DocCanvas::PORTRAIT);
         assert_eq!((clamped.x, clamped.y), (0.0, BG_H - 500.0));
-        let far = move_insert_rect(start, 0.0, 0.0, 5000.0, -500.0);
+        let far = move_insert_rect(start, 0.0, 0.0, 5000.0, -500.0, DocCanvas::PORTRAIT);
         assert_eq!((far.x, far.y), (BG_W - 400.0, 0.0));
 
         // Corner BR (handle 2) drags right/bottom edges.
-        let r = resize_insert_rect(start, 2, 600.0, 700.0);
+        let r = resize_insert_rect(start, 2, 600.0, 700.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y, r.w, r.h), (100.0, 120.0, 500.0, 580.0));
         // Corner TL (handle 0) drags left/top edges.
-        let r = resize_insert_rect(start, 0, 140.0, 160.0);
+        let r = resize_insert_rect(start, 0, 140.0, 160.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y, r.w, r.h), (140.0, 160.0, 360.0, 460.0));
         // Top edge (handle 4) only changes y/h; right edge (handle 5) only changes w.
-        let r = resize_insert_rect(start, 4, 999.0, 60.0);
+        let r = resize_insert_rect(start, 4, 999.0, 60.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y, r.w, r.h), (100.0, 60.0, 400.0, 560.0));
-        let r = resize_insert_rect(start, 5, 700.0, 999.0);
+        let r = resize_insert_rect(start, 5, 700.0, 999.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y, r.w, r.h), (100.0, 120.0, 600.0, 500.0));
         // Dragging the TL handle past the opposite edges collapses to the minimum side
         // anchored at the bottom-right corner and never flips.
-        let r = resize_insert_rect(start, 0, 5000.0, 5000.0);
+        let r = resize_insert_rect(start, 0, 5000.0, 5000.0, DocCanvas::PORTRAIT);
         assert_eq!(
             (r.x, r.y),
             (500.0 - MIN_INSERT_SIDE, 620.0 - MIN_INSERT_SIDE)
         );
         assert_eq!((r.w, r.h), (MIN_INSERT_SIDE, MIN_INSERT_SIDE));
         // Bottom-left corner (handle 3) drags the left and bottom edges.
-        let r = resize_insert_rect(start, 3, 5000.0, 5000.0);
+        let r = resize_insert_rect(start, 3, 5000.0, 5000.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y), (500.0 - MIN_INSERT_SIDE, 120.0));
         assert_eq!((r.w, r.h), (MIN_INSERT_SIDE, BG_H - 120.0));
         // Beyond canvas edges clamps to canvas bounds.
-        let r = resize_insert_rect(start, 2, 9999.0, 9999.0);
+        let r = resize_insert_rect(start, 2, 9999.0, 9999.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x + r.w, r.y + r.h), (BG_W, BG_H));
-        let r = resize_insert_rect(start, 0, -50.0, -50.0);
+        let r = resize_insert_rect(start, 0, -50.0, -50.0, DocCanvas::PORTRAIT);
         assert_eq!((r.x, r.y), (0.0, 0.0));
     }
 
     #[test]
     fn drawing_insert_rect_clamps_direction_and_minimum_size() {
-        let drawn = draw_insert_rect(100.0, 150.0, 300.0, 400.0);
+        let drawn = draw_insert_rect(100.0, 150.0, 300.0, 400.0, DocCanvas::PORTRAIT);
         assert_eq!(
             (drawn.x, drawn.y, drawn.w, drawn.h),
             (100.0, 150.0, 200.0, 250.0)
         );
-        let reversed = draw_insert_rect(300.0, 400.0, 100.0, 150.0);
+        let reversed = draw_insert_rect(300.0, 400.0, 100.0, 150.0, DocCanvas::PORTRAIT);
         assert_eq!(reversed, drawn);
 
-        let tiny = draw_insert_rect(300.0, 400.0, 301.0, 401.0);
+        let tiny = draw_insert_rect(300.0, 400.0, 301.0, 401.0, DocCanvas::PORTRAIT);
         assert_eq!((tiny.w, tiny.h), (MIN_INSERT_SIDE, MIN_INSERT_SIDE));
         assert_eq!((tiny.x, tiny.y), (300.0, 400.0));
 
-        let corner = draw_insert_rect(BG_W - 10.0, BG_H - 10.0, 5000.0, 5000.0);
+        let corner = draw_insert_rect(
+            BG_W - 10.0,
+            BG_H - 10.0,
+            5000.0,
+            5000.0,
+            DocCanvas::PORTRAIT,
+        );
         assert_eq!((corner.w, corner.h), (MIN_INSERT_SIDE, MIN_INSERT_SIDE));
         assert_eq!((corner.right(), corner.bottom()), (BG_W, BG_H));
 
-        let outside = draw_insert_rect(-100.0, -80.0, -10.0, -10.0);
+        let outside = draw_insert_rect(-100.0, -80.0, -10.0, -10.0, DocCanvas::PORTRAIT);
         assert!((outside.x, outside.y) == (0.0, 0.0));
         assert!((outside.w, outside.h) == (MIN_INSERT_SIDE, MIN_INSERT_SIDE));
     }

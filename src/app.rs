@@ -11,8 +11,8 @@ use tiny_skia::Pixmap;
 
 use crate::frames::{self, CustomFrame};
 use crate::model::*;
-use crate::paint::{self, ExportPhotoSpec, FrameArt};
 use crate::native_print;
+use crate::paint::{self, ExportPhotoSpec, FrameArt};
 use crate::print::{self, FitMode, PrintPreset};
 use crate::zip::{self, ZipEntry};
 
@@ -253,13 +253,18 @@ pub struct WorldGeom {
 
 /// Extent of the stage pixmap around the canvas shell, including any photo (with its handles and
 /// rotate knob allowance) that sticks out beyond the canvas card, so it can still be scrolled to.
-pub fn content_world(items: &[Item], selected: Option<ItemId>, s: f32) -> WorldGeom {
-    let shell_w = BG_W * s + SHELL_MARGIN * 2.0;
-    let shell_h = BG_H * s + SHELL_MARGIN * 2.0;
+pub fn content_world(
+    items: &[Item],
+    selected: Option<ItemId>,
+    s: f32,
+    page: DocCanvas,
+) -> WorldGeom {
+    let shell_w = page.w * s + SHELL_MARGIN * 2.0;
+    let shell_h = page.h * s + SHELL_MARGIN * 2.0;
     let mut min_x = -SHELL_MARGIN;
-    let mut max_x = BG_W * s + SHELL_MARGIN;
+    let mut max_x = page.w * s + SHELL_MARGIN;
     let mut min_y = -SHELL_MARGIN;
-    let mut max_y = BG_H * s + SHELL_MARGIN;
+    let mut max_y = page.h * s + SHELL_MARGIN;
     for it in items {
         let rad = it.rot.to_radians();
         let (sin, cos) = rad.sin_cos();
@@ -306,6 +311,8 @@ pub struct CollageApp {
     pub custom_frames: Vec<CustomFrame>,
     pub frame_choice: FrameChoice,
     pub frame_editor: Option<FrameEditor>,
+    /// Items and pan saved when entering a frame editor whose canvas differs, restored on cancel.
+    pub frame_editor_backup: Option<(Vec<Item>, Point<Pixels>)>,
     pub frame_name_input: Entity<InputState>,
     pub pending_frame_name: Option<String>,
     pub mode: Mode,
@@ -386,6 +393,7 @@ impl CollageApp {
             custom_frames,
             frame_choice: FrameChoice::Builtin,
             frame_editor: None,
+            frame_editor_backup: None,
             frame_name_input,
             pending_frame_name: None,
             mode: Mode::Collage,
@@ -576,9 +584,24 @@ impl CollageApp {
         self.custom_frames.iter().find(|f| f.id == id)
     }
 
+    /// Document canvas for the active frame (or the frame being edited): orientation and
+    /// aspect follow the frame artwork, so landscape frames use a landscape canvas.
+    pub fn canvas(&self) -> DocCanvas {
+        if let Some(ed) = &self.frame_editor {
+            return DocCanvas::for_frame(ed.art.pixmap.width(), ed.art.pixmap.height());
+        }
+        match &self.frame_choice {
+            FrameChoice::Custom(id) => self
+                .custom_frame(id)
+                .map(|f| DocCanvas::for_frame(f.art.pixmap.width(), f.art.pixmap.height()))
+                .unwrap_or(DocCanvas::PORTRAIT),
+            _ => DocCanvas::PORTRAIT,
+        }
+    }
+
     pub fn active_insert(&self) -> InsertRect {
         match &self.frame_choice {
-            FrameChoice::None => InsertRect::FULL,
+            FrameChoice::None => self.canvas().full(),
             FrameChoice::Builtin => InsertRect::DEFAULT,
             FrameChoice::Custom(id) => {
                 self.custom_frame(id)
@@ -590,10 +613,10 @@ impl CollageApp {
 
     /// Insert rect for layout: follows the editor while a frame is being edited.
     pub fn layout_insert(&self) -> InsertRect {
-        self.frame_editor
-            .as_ref()
-            .and_then(|e| e.insert)
-            .unwrap_or_else(|| self.active_insert())
+        if let Some(ed) = &self.frame_editor {
+            return ed.insert.unwrap_or_else(|| self.canvas().full());
+        }
+        self.active_insert()
     }
 
     pub fn active_frame_art(&self) -> Option<FrameArt> {
@@ -652,7 +675,11 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        let previous_canvas = self.canvas();
         self.frame_choice = choice;
+        if self.canvas() != previous_canvas {
+            self.pan = point(px(0.0), px(0.0));
+        }
         self.normalize_margins();
         if !self.items.is_empty() {
             let animate = self.mode == Mode::Collage;
@@ -697,6 +724,14 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        let previous_canvas = self.canvas();
+        let editor_canvas = DocCanvas::for_frame(art.art.pixmap.width(), art.art.pixmap.height());
+        let canvas_changed = editor_canvas != previous_canvas;
+        self.frame_editor_backup = if canvas_changed {
+            Some((self.items.clone(), self.pan))
+        } else {
+            None
+        };
         let cache_id = (Arc::as_ptr(&art.art.pixmap) as usize as u64) | (1u64 << 62);
         let needs_manual_insert = art.insert.is_none();
         self.pending_frame_name = Some(art.name.clone());
@@ -709,6 +744,9 @@ impl CollageApp {
             hover_handle: None,
             cache_id,
         });
+        if canvas_changed {
+            self.reset_for_canvas_change(cx);
+        }
         if needs_manual_insert {
             self.show_toast(
                 "未检测到透明内框，请在画布上按住并拖动，手动框出照片显示区域",
@@ -717,6 +755,16 @@ impl CollageApp {
             );
         }
         cx.refresh_windows();
+    }
+
+    /// Re-centers the view and re-flows photos after the canvas orientation/aspect changed.
+    fn reset_for_canvas_change(&mut self, cx: &mut Context<Self>) {
+        self.pan = point(px(0.0), px(0.0));
+        self.clamp_pan();
+        self.normalize_margins();
+        if !self.items.is_empty() {
+            self.apply_layout(self.layout, false, false, cx);
+        }
     }
 
     pub fn edit_custom_frame(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -729,6 +777,15 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        let previous_canvas = self.canvas();
+        let editor_canvas =
+            DocCanvas::for_frame(frame.art.pixmap.width(), frame.art.pixmap.height());
+        let canvas_changed = editor_canvas != previous_canvas;
+        self.frame_editor_backup = if canvas_changed {
+            Some((self.items.clone(), self.pan))
+        } else {
+            None
+        };
         self.frame_name_input
             .update(cx, |s, cx| s.set_value(frame.name.clone(), window, cx));
         self.frame_editor = Some(FrameEditor {
@@ -740,15 +797,56 @@ impl CollageApp {
             drag: None,
             hover_handle: None,
         });
+        if canvas_changed {
+            self.reset_for_canvas_change(cx);
+        }
         cx.refresh_windows();
     }
 
     pub fn cancel_frame_editor(&mut self, cx: &mut Context<Self>) {
-        if self.frame_editor.take().is_none() {
+        let Some(ed) = self.frame_editor.take() else {
             return;
-        }
+        };
         self.pending_frame_name = None;
         self.drag = None;
+        let editor_canvas = DocCanvas::for_frame(ed.art.pixmap.width(), ed.art.pixmap.height());
+        if editor_canvas != self.canvas() {
+            if let Some((items, pan)) = self.frame_editor_backup.take() {
+                // Photos imported while editing are kept and re-flowed on the restored canvas.
+                let known: std::collections::HashSet<ItemId> =
+                    items.iter().map(|it| it.id).collect();
+                let mut extra: Vec<Item> = self
+                    .items
+                    .iter()
+                    .filter(|it| !known.contains(&it.id))
+                    .cloned()
+                    .collect();
+                let mut restored = items;
+                let added = !extra.is_empty();
+                if added {
+                    let total = restored.len() + extra.len();
+                    let targets = compute_layout(
+                        self.layout,
+                        total,
+                        self.gap,
+                        self.margin,
+                        self.active_insert(),
+                    );
+                    apply_targets(&mut extra, &targets[restored.len()..]);
+                    restored.extend(extra);
+                }
+                self.items = restored;
+                self.pan = pan;
+                self.normalize_margins();
+                if added {
+                    self.record_history();
+                }
+            } else {
+                self.reset_for_canvas_change(cx);
+            }
+        } else {
+            self.frame_editor_backup = None;
+        }
         cx.refresh_windows();
     }
 
@@ -780,7 +878,7 @@ impl CollageApp {
             cx.refresh_windows();
             return;
         };
-        let insert = insert.normalized();
+        let insert = insert.normalized(self.canvas());
         let art = ed.art.clone();
         let thumb = ed.thumb.clone();
         let editing_existing = ed.id.is_some();
@@ -803,6 +901,7 @@ impl CollageApp {
             self.custom_frames.sort_by(|a, b| a.id.cmp(&b.id));
         }
         self.frame_editor = None;
+        self.frame_editor_backup = None;
         self.pending_frame_name = None;
         self.drag = None;
         self.frame_choice = FrameChoice::Custom(id);
@@ -944,18 +1043,7 @@ impl CollageApp {
             self.margin,
             self.layout_insert(),
         );
-        for (it, t) in self.items.iter_mut().zip(targets.iter()) {
-            it.x = t.x;
-            it.y = t.y;
-            it.w = t.w;
-            it.h = t.h;
-            it.rot = t.rot;
-            it.base_w = t.w;
-            it.base_h = t.h;
-            it.border = t.border;
-            it.radius = t.radius;
-            it.shadow = t.shadow;
-        }
+        apply_targets(&mut self.items, &targets);
         if let Some(id) = self.selected_id {
             if !self.items.iter().any(|it| it.id == id) {
                 self.selected_id = None;
@@ -1095,8 +1183,9 @@ impl CollageApp {
     pub fn screen_to_native(&self, pos: Point<Pixels>) -> (f32, f32) {
         let b = self.vp_bounds.get();
         let s = self.scale();
-        let shell_w = BG_W * s + SHELL_MARGIN * 2.0;
-        let shell_h = BG_H * s + SHELL_MARGIN * 2.0;
+        let page = self.canvas();
+        let shell_w = page.w * s + SHELL_MARGIN * 2.0;
+        let shell_h = page.h * s + SHELL_MARGIN * 2.0;
         let ox = b.origin.x.as_f32()
             + (b.size.width.as_f32() - shell_w) / 2.0
             + self.pan.x.as_f32()
@@ -1111,8 +1200,9 @@ impl CollageApp {
     pub fn native_to_viewport(&self, nx: f32, ny: f32) -> (f32, f32) {
         let b = self.vp_bounds.get();
         let s = self.scale();
-        let shell_w = BG_W * s + SHELL_MARGIN * 2.0;
-        let shell_h = BG_H * s + SHELL_MARGIN * 2.0;
+        let page = self.canvas();
+        let shell_w = page.w * s + SHELL_MARGIN * 2.0;
+        let shell_h = page.h * s + SHELL_MARGIN * 2.0;
         let ox = b.origin.x.as_f32()
             + (b.size.width.as_f32() - shell_w) / 2.0
             + self.pan.x.as_f32()
@@ -1128,8 +1218,9 @@ impl CollageApp {
     }
 
     pub fn world_geometry(&self, s: f32) -> WorldGeom {
+        let page = self.canvas();
         if self.mode == Mode::Batch || self.frame_editor.is_some() {
-            return content_world(&[], None, s);
+            return content_world(&[], None, s, page);
         }
         let effective: Vec<Item> = self
             .items
@@ -1146,7 +1237,7 @@ impl CollageApp {
                 }
             })
             .collect();
-        content_world(&effective, self.selected_id, s)
+        content_world(&effective, self.selected_id, s, page)
     }
 
     pub fn can_pan(&self) -> bool {
@@ -1166,8 +1257,9 @@ impl CollageApp {
         let wg = self.world_geometry(s);
         let usable_w = self.vp_size.0 - STAGE_PAD_X * 2.0;
         let usable_h = self.vp_size.1 - STAGE_PAD_TOP - STAGE_PAD_BOTTOM;
-        let shell_w = BG_W * s + SHELL_MARGIN * 2.0;
-        let shell_h = BG_H * s + SHELL_MARGIN * 2.0;
+        let page = self.canvas();
+        let shell_w = page.w * s + SHELL_MARGIN * 2.0;
+        let shell_h = page.h * s + SHELL_MARGIN * 2.0;
         let (lo_x, hi_x) = pan_axis_range(wg.pad_left, wg.pad_right, shell_w, usable_w);
         let (lo_y, hi_y) = pan_axis_range(wg.pad_top, wg.pad_bottom, shell_h, usable_h);
         self.pan.x = px(self.pan.x.as_f32().clamp(lo_x, hi_x));
@@ -1237,7 +1329,8 @@ impl CollageApp {
     }
 
     pub fn hit_item_at(&self, nx: f32, ny: f32) -> Option<&Item> {
-        if nx < 0.0 || nx > BG_W || ny < 0.0 || ny > BG_H {
+        let page = self.canvas();
+        if nx < 0.0 || nx > page.w || ny < 0.0 || ny > page.h {
             return None;
         }
         let insert = self.active_insert();
@@ -1447,9 +1540,10 @@ impl CollageApp {
     /// Starts drawing, moving or resizing the insert rect. Returns false when the pointer missed it.
     fn frame_editor_pointer_down(&mut self, nx: f32, ny: f32) -> bool {
         let Some(insert) = self.frame_editor.as_ref().and_then(|ed| ed.insert) else {
+            let page = self.canvas();
             if self.frame_editor.is_none()
-                || !(0.0..=BG_W).contains(&nx)
-                || !(0.0..=BG_H).contains(&ny)
+                || !(0.0..=page.w).contains(&nx)
+                || !(0.0..=page.h).contains(&ny)
             {
                 return false;
             }
@@ -1498,6 +1592,7 @@ impl CollageApp {
             .as_ref()
             .is_some_and(|ed| ed.drag.is_some())
         {
+            let page = self.canvas();
             let Some(ed) = self.frame_editor.as_mut() else {
                 return;
             };
@@ -1510,16 +1605,16 @@ impl CollageApp {
                     let Some(start) = start else {
                         return;
                     };
-                    Some(move_insert_rect(start, off_x, off_y, nx, ny))
+                    Some(move_insert_rect(start, off_x, off_y, nx, ny, page))
                 }
                 FrameDragKind::Resize { handle } => {
                     let Some(start) = start else {
                         return;
                     };
-                    Some(resize_insert_rect(start, handle, nx, ny))
+                    Some(resize_insert_rect(start, handle, nx, ny, page))
                 }
                 FrameDragKind::Draw { origin_x, origin_y } => {
-                    Some(draw_insert_rect(origin_x, origin_y, nx, ny))
+                    Some(draw_insert_rect(origin_x, origin_y, nx, ny, page))
                 }
             };
             let previous = ed.insert;
@@ -2059,8 +2154,9 @@ impl CollageApp {
             self.sync_inspector_inputs(window, cx);
             return;
         }
-        let tx = nx.clamp(-4000.0, BG_W + 4000.0);
-        let ty = ny.clamp(-4000.0, BG_H + 4000.0);
+        let page = self.canvas();
+        let tx = nx.clamp(-4000.0, page.w + 4000.0);
+        let ty = ny.clamp(-4000.0, page.h + 4000.0);
         if (tx - sel.x).abs() < 0.01 && (ty - sel.y).abs() < 0.01 {
             self.sync_inspector_inputs(window, cx);
             return;
@@ -2257,7 +2353,11 @@ impl CollageApp {
         self.selected_id = first_id;
         self.hover_id = None;
         self.apply_layout(self.layout, false, false, cx);
-        self.record_history();
+        // While editing a frame on a different canvas the layout follows the editor canvas,
+        // so a history entry here would mix canvases; the editor exit records it instead.
+        if self.frame_editor_backup.is_none() {
+            self.record_history();
+        }
         let mut msg = if had_items {
             format!("已添加 {} 张照片，并已重新排版", loaded)
         } else {
@@ -2476,12 +2576,13 @@ impl CollageApp {
         let frame = self.active_frame_art();
         let insert = self.active_insert();
         let (specs, clip) = self.current_export_specs();
-        paint::document_thumb(frame.as_ref(), &specs, clip, insert)
+        paint::document_thumb(self.canvas(), frame.as_ref(), &specs, clip, insert)
     }
 
     pub fn print_preview_pixmap(&self, preset: &PrintPreset, fit: FitMode) -> Pixmap {
-        let (_, th) = preset.pixel_size();
-        let scale = 260.0 / th as f32;
+        let page = self.canvas();
+        let (_, th) = preset.oriented_pixel_size(page);
+        let scale = 260.0 / th.max(1) as f32;
         let frame = self.active_frame_art();
         let insert = self.active_insert();
         let (specs, clip) = self.current_export_specs();
@@ -2489,6 +2590,7 @@ impl CollageApp {
             preset,
             fit,
             scale,
+            page,
             frame.as_ref(),
             &specs,
             clip,
@@ -2550,6 +2652,7 @@ impl CollageApp {
         let prefix = sanitize_base_name(&self.export_name_value(cx));
 
         // Snapshot everything needed by the background task.
+        let canvas = self.canvas();
         let frame = self.active_frame_art();
         let insert = self.active_insert();
         let job = match self.mode {
@@ -2567,6 +2670,7 @@ impl CollageApp {
                 ExportJob::Collage {
                     scale,
                     format,
+                    canvas,
                     frame,
                     insert,
                     specs: self.collage_export_specs(),
@@ -2592,6 +2696,7 @@ impl CollageApp {
                 ExportJob::Batch {
                     scale,
                     format,
+                    canvas,
                     frame,
                     insert,
                     items,
@@ -2713,6 +2818,7 @@ impl CollageApp {
         Some(PrintJob {
             preset: ui.preset,
             fit: ui.fit,
+            canvas: self.canvas(),
             frame: self.active_frame_art(),
             insert: self.active_insert(),
             specs,
@@ -2736,6 +2842,7 @@ impl CollageApp {
             return;
         };
         let preset = job.preset;
+        let canvas = job.canvas;
         let title = sanitize_base_name(&self.title);
         let (printer, copies) = self
             .print
@@ -2744,12 +2851,19 @@ impl CollageApp {
             .unwrap_or((None, 1));
         self.begin_print(cx);
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { run_native_print(job) }).await;
+            let result = cx
+                .background_spawn(async move { run_native_print(job) })
+                .await;
             this.update(cx, |app, cx| {
                 let outcome = match result {
-                    Ok(payload) => {
-                        native_print::print(&payload, preset, &title, printer.as_deref(), copies)
-                    }
+                    Ok(payload) => native_print::print(
+                        &payload,
+                        preset,
+                        canvas,
+                        &title,
+                        printer.as_deref(),
+                        copies,
+                    ),
                     Err(err) => Err(err),
                 };
                 match outcome {
@@ -2782,6 +2896,7 @@ enum HandleKind {
 pub struct PrintJob {
     pub preset: &'static PrintPreset,
     pub fit: FitMode,
+    pub canvas: DocCanvas,
     pub frame: Option<FrameArt>,
     pub insert: InsertRect,
     pub specs: Vec<ExportPhotoSpec>,
@@ -2822,6 +2937,7 @@ pub enum ExportJob {
     Collage {
         scale: u32,
         format: ExportFormat,
+        canvas: DocCanvas,
         frame: Option<FrameArt>,
         insert: InsertRect,
         specs: Vec<ExportPhotoSpec>,
@@ -2831,6 +2947,7 @@ pub enum ExportJob {
     Batch {
         scale: u32,
         format: ExportFormat,
+        canvas: DocCanvas,
         frame: Option<FrameArt>,
         insert: InsertRect,
         items: Vec<(PathBuf, String)>,
@@ -2879,13 +2996,15 @@ fn run_export(job: ExportJob) -> Result<String, String> {
         ExportJob::Collage {
             scale,
             format,
+            canvas,
             frame,
             insert,
             specs,
             clip,
             file_name,
         } => {
-            let pix = paint::compose_document(scale as f32, frame.as_ref(), &specs, clip, insert);
+            let pix =
+                paint::compose_document(scale as f32, canvas, frame.as_ref(), &specs, clip, insert);
             let bytes = format.encode(&pix)?;
             let path = unique_path(&dir, &file_name);
             std::fs::write(&path, &bytes).map_err(|e| format!("写入文件失败：{e}"))?;
@@ -2893,17 +3012,19 @@ fn run_export(job: ExportJob) -> Result<String, String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or(file_name);
+            let (pw, ph) = canvas.pixel_size(scale as f32);
             Ok(format!(
                 "已导出 {} · {} × {} px · {}",
                 format.label(),
-                BG_W as u32 * scale,
-                BG_H as u32 * scale,
+                pw,
+                ph,
                 shown
             ))
         }
         ExportJob::Batch {
             scale,
             format,
+            canvas,
             frame,
             insert,
             items,
@@ -2929,8 +3050,14 @@ fn run_export(job: ExportJob) -> Result<String, String> {
                     rot: settings.rot,
                     style,
                 };
-                let pix =
-                    paint::compose_document(scale as f32, frame.as_ref(), &[spec], clipped, insert);
+                let pix = paint::compose_document(
+                    scale as f32,
+                    canvas,
+                    frame.as_ref(),
+                    &[spec],
+                    clipped,
+                    insert,
+                );
                 let bytes = format.encode(&pix)?;
                 let base = batch_output_name(name, i, &prefix, &mut used);
                 entries.push(ZipEntry {
@@ -2950,23 +3077,22 @@ fn run_export(job: ExportJob) -> Result<String, String> {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| entry.name.clone());
+                let (pw, ph) = canvas.pixel_size(scale as f32);
                 return Ok(format!(
                     "已导出 {} · {} × {} px · {}",
-                    entry.name,
-                    BG_W as u32 * scale,
-                    BG_H as u32 * scale,
-                    shown
+                    entry.name, pw, ph, shown
                 ));
             }
             let zip_bytes = zip::build_zip(&entries, now);
             let path = unique_path(&dir, &zip_name);
             std::fs::write(&path, &zip_bytes).map_err(|e| format!("写入 ZIP 失败：{e}"))?;
+            let (pw, ph) = canvas.pixel_size(scale as f32);
             Ok(format!(
                 "已导出 {} 张成品 · {} · {} × {} px · {}",
                 count,
                 format.label(),
-                BG_W as u32 * scale,
-                BG_H as u32 * scale,
+                pw,
+                ph,
                 zip_name
             ))
         }
@@ -2978,6 +3104,7 @@ fn render_print_pix(job: &PrintJob) -> Pixmap {
         job.preset,
         job.fit,
         1.0,
+        job.canvas,
         job.frame.as_ref(),
         &job.specs,
         job.clip,
@@ -2989,16 +3116,24 @@ fn compose_print_pixmap(
     preset: &PrintPreset,
     fit: FitMode,
     scale: f32,
+    canvas: DocCanvas,
     frame: Option<&FrameArt>,
     specs: &[ExportPhotoSpec],
     clip: bool,
     insert: InsertRect,
 ) -> Pixmap {
-    let (tw, th) = preset.pixel_size();
+    let (tw, th) = preset.oriented_pixel_size(canvas);
     let pw = (tw as f32 * scale).round().max(1.0) as u32;
     let ph = (th as f32 * scale).round().max(1.0) as u32;
     let inset = (preset.content_margin_px() * scale).round() as u32;
-    let doc = paint::compose_document(preset.unit(fit) * scale, frame, specs, clip, insert);
+    let doc = paint::compose_document(
+        preset.unit(canvas, fit) * scale,
+        canvas,
+        frame,
+        specs,
+        clip,
+        insert,
+    );
     paint::fit_to_target(&doc, pw, ph, inset)
 }
 
@@ -3008,7 +3143,7 @@ fn run_native_print(mut job: PrintJob) -> Result<Vec<u8>, String> {
         job.specs.push(batch.layout.spec(pix));
     }
     let pix = render_print_pix(&job);
-    native_print::payload(&pix, job.preset)
+    native_print::payload(&pix, job.preset, job.canvas)
 }
 
 /* ---------------------------------- decoding ---------------------------------- */
@@ -3192,8 +3327,7 @@ fn decode_frame_art(path: &Path) -> Result<DecodedFrameArt, String> {
     let pixmap = Arc::new(paint::premultiply_rgba(&rgba));
     let insert = frames::detect_insert_rect(&pixmap);
     let cutout = insert.is_some();
-    let thumb_pix =
-        paint::frame_thumb_pixmap(&pixmap, frames::FRAME_THUMB_W, frames::FRAME_THUMB_H);
+    let thumb_pix = frames::frame_thumb_pixmap_for(&pixmap);
     let thumb = paint::render_image_from_pixmap(&thumb_pix);
     let name = frames::clean_frame_name(&clean_name(&file_name_of(path)));
     Ok(DecodedFrameArt {
@@ -3360,7 +3494,8 @@ impl CollageApp {
 mod tests {
     use super::{clamp_margins, content_world, pan_axis_range};
     use crate::model::{
-        BG_H, BG_W, InsertRect, Item, MIN_INSERT_SIDE, SAFE_H, SAFE_W, SAFE_X, SAFE_Y, SHELL_MARGIN,
+        BG_H, BG_W, DocCanvas, InsertRect, Item, MIN_INSERT_SIDE, SAFE_H, SAFE_W, SAFE_X, SAFE_Y,
+        SHELL_MARGIN,
     };
 
     fn single_item(x: f32, y: f32, w: f32, h: f32) -> Item {
@@ -3385,7 +3520,7 @@ mod tests {
     fn default_single_photo_stays_inside_shell() {
         let s = 0.36;
         let item = single_item(SAFE_X + SAFE_W / 2.0, SAFE_Y + SAFE_H / 2.0, 953.0, 1296.0);
-        let wg = content_world(&[item.clone()], Some(1), s);
+        let wg = content_world(&[item.clone()], Some(1), s, DocCanvas::PORTRAIT);
         assert_eq!(
             (wg.pad_left, wg.pad_top, wg.pad_right, wg.pad_bottom),
             (0.0, 0.0, 0.0, 0.0)
@@ -3401,7 +3536,7 @@ mod tests {
         let shell_h = BG_H * s + SHELL_MARGIN * 2.0;
         // Photo dragged above the canvas top (and left beyond the left edge).
         let item = single_item(60.0, 120.0, 400.0, 500.0);
-        let wg = content_world(&[item.clone()], Some(1), s);
+        let wg = content_world(&[item.clone()], Some(1), s, DocCanvas::PORTRAIT);
         assert!(
             wg.pad_top > 60.0,
             "top overflow should be reachable: {:?}",
@@ -3413,7 +3548,7 @@ mod tests {
             wg
         );
         // Selected item reserves room for the rotate knob above the frame.
-        let unselected = content_world(&[item], None, s);
+        let unselected = content_world(&[item], None, s, DocCanvas::PORTRAIT);
         assert!((wg.pad_top - unselected.pad_top - 44.0).abs() <= 1.0);
         assert_eq!(wg.world_h, shell_h + wg.pad_top + wg.pad_bottom);
         assert_eq!(wg.world_w, shell_w + wg.pad_left + wg.pad_right);
@@ -3434,6 +3569,22 @@ mod tests {
         assert_eq!((lo, hi), (0.0, 200.0));
         let (lo, hi) = pan_axis_range(0.0, 60.0, 600.0, 600.0);
         assert_eq!((lo, hi), (-60.0, 0.0));
+    }
+
+    #[test]
+    fn landscape_canvas_world_matches_landscape_frame() {
+        let s = 0.36;
+        let page = DocCanvas::for_frame(1085, 734);
+        // A photo laid out inside the landscape canvas stays within the shell bounds.
+        let item = single_item(874.0, 591.5, 700.0, 500.0);
+        let wg = content_world(&[item], Some(1), s, page);
+        assert_eq!(
+            (wg.pad_left, wg.pad_top, wg.pad_right, wg.pad_bottom),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(wg.world_w, page.w * s + SHELL_MARGIN * 2.0);
+        assert_eq!(wg.world_h, page.h * s + SHELL_MARGIN * 2.0);
+        assert!(wg.world_w > wg.world_h);
     }
 
     #[test]

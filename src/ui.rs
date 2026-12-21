@@ -41,7 +41,8 @@ impl CollageApp {
         self.vp_size = (w, h);
         let avail_w = (w - STAGE_PAD_X * 2.0 - SHELL_MARGIN * 2.0).max(1.0);
         let avail_h = (h - STAGE_PAD_TOP - STAGE_PAD_BOTTOM - SHELL_MARGIN * 2.0).max(1.0);
-        let fit = ((avail_w / BG_W).min(avail_h / BG_H)).max(0.08);
+        let page = self.canvas();
+        let fit = ((avail_w / page.w).min(avail_h / page.h)).max(0.08);
         if (fit - self.fit).abs() > 0.0005 {
             self.fit = fit;
             self.clamp_pan();
@@ -76,6 +77,9 @@ impl CollageApp {
         mix_f!(self.vp_size.0);
         mix_f!(self.vp_size.1);
         mix!(self.show_guides);
+        let page = self.canvas();
+        mix_f!(page.w);
+        mix_f!(page.h);
         mix!(self.clip_to_frame);
         mix!(self.frame_cache_id());
         let insert = self.layout_insert();
@@ -213,8 +217,8 @@ impl CollageApp {
         let shell_h_px = ((wg.world_h * dpr_eff).round().max(1.0)) as u32;
         let origin_x = (wg.pad_left + SHELL_MARGIN) * dpr_eff;
         let origin_y = (wg.pad_top + SHELL_MARGIN) * dpr_eff;
-        let doc_w = ((BG_W * unit).round().max(1.0)) as u32;
-        let doc_h = ((BG_H * unit).round().max(1.0)) as u32;
+        let page = self.canvas();
+        let (doc_w, doc_h) = page.pixel_size(unit);
 
         let frame_id = self.frame_cache_id();
         let frame_art: Option<FrameArt> = match &self.frame_editor {
@@ -252,7 +256,7 @@ impl CollageApp {
                 };
                 (rect, true, Some((rect, active_handle, ed.hover_handle)))
             } else {
-                (InsertRect::FULL, false, None)
+                (page.full(), false, None)
             }
         } else if self.mode == Mode::Batch {
             (
@@ -335,6 +339,7 @@ impl CollageApp {
                 margin_px,
                 unit,
                 dpr_eff,
+                page,
                 scaled_frame.as_ref(),
                 &photos,
                 clip,
@@ -349,13 +354,19 @@ impl CollageApp {
                 origin_y,
                 unit,
                 dpr_eff,
+                page,
                 rect,
                 active_handle,
                 hover_handle,
             );
         }
         let image = paint::render_image_from_pixmap(&pixmap);
-        self.scene = Some(CachedScene { key, image, scale: s, wg });
+        self.scene = Some(CachedScene {
+            key,
+            image,
+            scale: s,
+            wg,
+        });
     }
 
     /* --------------------------------- topbar ------------------------------- */
@@ -364,6 +375,7 @@ impl CollageApp {
 
     fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_batch = self.mode == Mode::Batch;
+        let page = self.canvas();
         let mode_btn = |mode: Mode,
                         label: &'static str,
                         icon: IconName,
@@ -503,7 +515,7 @@ impl CollageApp {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child("原尺寸 1181 × 1748 px"),
+                            .child(format!("原尺寸 {} × {} px", page.w, page.h)),
                     )
                     .child(icon_button(
                         "open-print",
@@ -1207,8 +1219,9 @@ impl CollageApp {
     fn stage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_batch = self.mode == Mode::Batch;
         let scale = self.scale();
-        let shell_w = BG_W * scale + SHELL_MARGIN * 2.0;
-        let shell_h = BG_H * scale + SHELL_MARGIN * 2.0;
+        let page = self.canvas();
+        let shell_w = page.w * scale + SHELL_MARGIN * 2.0;
+        let shell_h = page.h * scale + SHELL_MARGIN * 2.0;
 
         let vp_bounds = self.vp_bounds.clone();
         let image = self.scene.as_ref().map(|s| s.image.clone());
@@ -1222,17 +1235,19 @@ impl CollageApp {
             move |bounds, (), window, _cx| {
                 vp_bounds.set(bounds);
                 let Some(image) = image.clone() else { return };
-                let Some((scene_s, scene_wg)) = scene_geom else { return };
+                let Some((scene_s, scene_wg)) = scene_geom else {
+                    return;
+                };
                 let s = fit * zoom;
                 let k = s / scene_s;
-                let ox = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0
-                    + pan.x.as_f32()
-                    - BG_W * s / 2.0
-                    - (scene_wg.pad_left + SHELL_MARGIN) * k;
-                let oy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0
-                    + pan.y.as_f32()
-                    - BG_H * s / 2.0
-                    - (scene_wg.pad_top + SHELL_MARGIN) * k;
+                let ox =
+                    bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0 + pan.x.as_f32()
+                        - page.w * s / 2.0
+                        - (scene_wg.pad_left + SHELL_MARGIN) * k;
+                let oy =
+                    bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0 + pan.y.as_f32()
+                        - page.h * s / 2.0
+                        - (scene_wg.pad_top + SHELL_MARGIN) * k;
                 let dest = Bounds {
                     origin: point(px(ox), px(oy)),
                     size: size(px(scene_wg.world_w * k), px(scene_wg.world_h * k)),
@@ -1752,6 +1767,7 @@ impl CollageApp {
 
     fn frame_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let in_batch = self.mode == Mode::Batch;
+        let page = self.canvas();
         let active = self.frame_choice.clone();
         let mut grid = div().flex().flex_wrap().gap(px(8.)).w_full();
         grid = grid.child(self.frame_card(
@@ -1835,7 +1851,7 @@ impl CollageApp {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(MUTED))
-                            .child("1181 × 1748 px"),
+                            .child(format!("{} × {} px", page.w, page.h)),
                     ),
             )
             .child(grid);
@@ -2683,8 +2699,22 @@ impl CollageApp {
         let format = export.format;
         let scale_v = export.scale;
         let busy = export.busy;
-        let w = BG_W as u32 * scale_v;
-        let h = BG_H as u32 * scale_v;
+        let page = self.canvas();
+        let (w, h) = page.pixel_size(scale_v as f32);
+        let (w1, h1) = page.pixel_size(1.0);
+        let (w2, h2) = page.pixel_size(2.0);
+        let thumb_box_h = 83.0f32;
+        let (thumb_w, thumb_h) = if page.w >= page.h {
+            (
+                thumb_box_h,
+                (thumb_box_h * page.h / page.w).round().max(1.0),
+            )
+        } else {
+            (
+                (thumb_box_h * page.w / page.h).round().max(1.0),
+                thumb_box_h,
+            )
+        };
         let count = if in_batch {
             self.batch_items.len()
         } else {
@@ -2814,40 +2844,39 @@ impl CollageApp {
                 }))
         };
 
-        let size_btn =
-            |label: &'static str, sub: &'static str, val: u32, cx: &mut Context<Self>| {
-                let active = scale_v == val;
-                h_flex()
-                    .id(SharedString::from(format!("size-{}", val)))
-                    .flex_1()
-                    .h(px(36.))
-                    .gap(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(9.))
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(rgb(PANEL_STRONG)))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if active {
-                                rgb(ACCENT_DEEP)
-                            } else {
-                                rgb(INK_SOFT)
-                            })
-                            .child(label),
-                    )
-                    .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(sub))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        if let Some(e) = this.export.as_mut() {
-                            if !e.busy {
-                                e.scale = val;
-                            }
+        let size_btn = |label: &'static str, sub: String, val: u32, cx: &mut Context<Self>| {
+            let active = scale_v == val;
+            h_flex()
+                .id(SharedString::from(format!("size-{}", val)))
+                .flex_1()
+                .h(px(36.))
+                .gap(px(6.))
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .when(active, |el| el.bg(rgb(PANEL_STRONG)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if active {
+                            rgb(ACCENT_DEEP)
+                        } else {
+                            rgb(INK_SOFT)
+                        })
+                        .child(label),
+                )
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(sub))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    if let Some(e) = this.export.as_mut() {
+                        if !e.busy {
+                            e.scale = val;
                         }
-                        cx.refresh_windows();
-                    }))
-            };
+                    }
+                    cx.refresh_windows();
+                }))
+        };
 
         let spec_text = if in_batch {
             format!(
@@ -2864,7 +2893,11 @@ impl CollageApp {
 
         let header = modal_header(
             if in_batch { "BATCH EXPORT" } else { "EXPORT" },
-            if in_batch { "批量导出作品" } else { "导出作品" },
+            if in_batch {
+                "批量导出作品"
+            } else {
+                "导出作品"
+            },
             if in_batch {
                 "按统一设置逐张生成成品，每张照片各自输出一张，原图像素渲染。"
             } else {
@@ -2888,8 +2921,8 @@ impl CollageApp {
                     .border_color(rgb(LINE))
                     .child(
                         div()
-                            .w(px(56.))
-                            .h(px(83.))
+                            .w(px(thumb_w))
+                            .h(px(thumb_h))
                             .flex_none()
                             .rounded(px(4.))
                             .overflow_hidden()
@@ -2997,8 +3030,18 @@ impl CollageApp {
                             .w_full()
                             .rounded(px(12.))
                             .bg(rgb(0xf0e7dc))
-                            .child(size_btn("1×", "1181 × 1748 · 原始尺寸", 1, cx))
-                            .child(size_btn("2×", "2362 × 3496 · 超清放大", 2, cx)),
+                            .child(size_btn(
+                                "1×",
+                                format!("{} × {} · 原始尺寸", w1, h1),
+                                1,
+                                cx,
+                            ))
+                            .child(size_btn(
+                                "2×",
+                                format!("{} × {} · 超清放大", w2, h2),
+                                2,
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -3114,14 +3157,16 @@ impl CollageApp {
         let preset = ui.preset;
         let fit = ui.fit;
         let busy = ui.busy;
-        let (tw, th) = preset.pixel_size();
-        let preview_h = 210.0;
-        let preview_w = preview_h * tw as f32 / th as f32;
-        let safe = (preset.safe_px() / th as f32 * preview_h).min(preview_h / 4.0);
+        let page = self.canvas();
+        let (tw, th) = preset.oriented_pixel_size(page);
+        let preview_scale = (210.0 / th as f32).min(240.0 / tw as f32);
+        let preview_w = tw as f32 * preview_scale;
+        let preview_h = th as f32 * preview_scale;
+        let safe = preset.safe_px() * preview_scale;
 
         let preset_card = |p: &'static PrintPreset, cx: &mut Context<Self>| {
             let active = preset.id == p.id;
-            let (w, h) = p.pixel_size();
+            let (w, h) = p.oriented_pixel_size(page);
             h_flex()
                 .id(SharedString::from(format!("print-preset-{}", p.id)))
                 .h(px(44.))
@@ -3132,7 +3177,11 @@ impl CollageApp {
                 .rounded(px(11.))
                 .border_1()
                 .border_color(if active { rgb(ACCENT) } else { rgb(LINE) })
-                .bg(if active { rgb(ACCENT_WASH) } else { rgb(PANEL_STRONG) })
+                .bg(if active {
+                    rgb(ACCENT_WASH)
+                } else {
+                    rgb(PANEL_STRONG)
+                })
                 .cursor_pointer()
                 .when(!active, |el| el.hover(|s| s.border_color(rgb(0xcfbaaa))))
                 .child(
@@ -3189,7 +3238,11 @@ impl CollageApp {
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(if active { rgb(ACCENT_DEEP) } else { rgb(INK_SOFT) })
+                        .text_color(if active {
+                            rgb(ACCENT_DEEP)
+                        } else {
+                            rgb(INK_SOFT)
+                        })
                         .child(mode.label()),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -3202,14 +3255,19 @@ impl CollageApp {
                 }))
         };
 
+        let (paper_w, paper_h) = preset.oriented_paper_mm(page);
         let spec_text = format!(
             "{} × {} mm · {} dpi · {} × {} px · {}",
-            preset.paper_mm.0,
-            preset.paper_mm.1,
+            paper_w,
+            paper_h,
             preset.dpi,
             tw,
             th,
-            if preset.borderless { "无边框" } else { "有边距" }
+            if preset.borderless {
+                "无边框"
+            } else {
+                "有边距"
+            }
         );
 
         let mut preset_cards: Vec<Stateful<Div>> = Vec::new();
@@ -3222,12 +3280,11 @@ impl CollageApp {
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .size(px(6.))
-                        .rounded(px(3.))
-                        .bg(rgb(if online { SAGE } else { FAINT })),
-                )
+                .child(div().size(px(6.)).rounded(px(3.)).bg(rgb(if online {
+                    SAGE
+                } else {
+                    FAINT
+                })))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -3252,7 +3309,11 @@ impl CollageApp {
                     .rounded(px(9.))
                     .border_1()
                     .border_color(if selected { rgb(ACCENT) } else { rgb(LINE) })
-                    .bg(if selected { rgb(ACCENT_WASH) } else { rgb(PANEL_STRONG) })
+                    .bg(if selected {
+                        rgb(ACCENT_WASH)
+                    } else {
+                        rgb(PANEL_STRONG)
+                    })
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_weight(if selected {
@@ -3260,7 +3321,11 @@ impl CollageApp {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(if selected { rgb(ACCENT_DEEP) } else { rgb(INK_SOFT) })
+                    .text_color(if selected {
+                        rgb(ACCENT_DEEP)
+                    } else {
+                        rgb(INK_SOFT)
+                    })
                     .child(value.clone())
                     .child(div().flex_1())
                     .child(status_badge(online))
@@ -3309,7 +3374,11 @@ impl CollageApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(INK))
-                    .child(ui.printer.clone().unwrap_or_else(|| "系统默认打印机".into())),
+                    .child(
+                        ui.printer
+                            .clone()
+                            .unwrap_or_else(|| "系统默认打印机".into()),
+                    ),
             )
             .when(!ui.printers.is_empty(), |el| {
                 let online = ui
@@ -3318,13 +3387,11 @@ impl CollageApp {
                     .and_then(|name| ui.printer_online.get(name))
                     .copied()
                     .unwrap_or(true);
-                el.cursor_pointer()
-                    .child(status_badge(online))
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(13.))
-                            .text_color(rgb(MUTED)),
-                    )
+                el.cursor_pointer().child(status_badge(online)).child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(px(13.))
+                        .text_color(rgb(MUTED)),
+                )
             });
 
         let printer_popover = gpui_kit::base::Popover::new("print-printer-popover")
@@ -3332,17 +3399,19 @@ impl CollageApp {
             .min_w(px(0.))
             .offset(px(6.))
             .open(ui.printer_open && !ui.printers.is_empty())
-            .on_open_change(window.listener_for(&cx.entity(), |this, open: &bool, _w, cx| {
-                if let Some(p) = this.print.as_mut() {
-                    if !p.printers.is_empty() && !p.busy {
-                        p.printer_open = *open;
-                        if *open {
-                            p.printer_online = native_print::printer_statuses();
+            .on_open_change(
+                window.listener_for(&cx.entity(), |this, open: &bool, _w, cx| {
+                    if let Some(p) = this.print.as_mut() {
+                        if !p.printers.is_empty() && !p.busy {
+                            p.printer_open = *open;
+                            if *open {
+                                p.printer_online = native_print::printer_statuses();
+                            }
                         }
                     }
-                }
-                cx.refresh_windows();
-            }))
+                    cx.refresh_windows();
+                }),
+            )
             .trigger_with(move |_, _, _| printer_trigger.into_any_element())
             .content(move |_, _, _| printer_popup);
 
@@ -3363,7 +3432,11 @@ impl CollageApp {
                     .justify_center()
                     .cursor_pointer()
                     .when(ui.copies <= 1, |el| el.opacity(0.4))
-                    .child(Icon::new(IconName::Minus).size(px(12.)).text_color(rgb(INK_SOFT)))
+                    .child(
+                        Icon::new(IconName::Minus)
+                            .size(px(12.))
+                            .text_color(rgb(INK_SOFT)),
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                         if let Some(p) = this.print.as_mut() {
                             if !p.busy {
@@ -3395,7 +3468,11 @@ impl CollageApp {
                     .justify_center()
                     .cursor_pointer()
                     .when(ui.copies >= 10, |el| el.opacity(0.4))
-                    .child(Icon::new(IconName::Plus).size(px(12.)).text_color(rgb(INK_SOFT)))
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(px(12.))
+                            .text_color(rgb(INK_SOFT)),
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                         if let Some(p) = this.print.as_mut() {
                             if !p.busy {
@@ -3490,7 +3567,7 @@ impl CollageApp {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(ACCENT_DEEP))
-                                    .child(if preset.exact() {
+                                    .child(if preset.exact_for(page) {
                                         "1:1 原生像素"
                                     } else {
                                         "按比例适配"
@@ -3792,7 +3869,11 @@ fn modal_footer(
                 .items_start()
                 .flex_1()
                 .min_w(px(0.))
-                .child(Icon::new(IconName::Info).size(px(14.)).text_color(rgb(0xa18d7e)))
+                .child(
+                    Icon::new(IconName::Info)
+                        .size(px(14.))
+                        .text_color(rgb(0xa18d7e)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -3820,9 +3901,7 @@ fn modal_footer(
                         .justify_center()
                         .cursor_pointer()
                         .when(!busy, |el| {
-                            el.hover(|s| {
-                                s.bg(rgb(0xf3ebe1)).border_color(rgb(LINE_STRONG))
-                            })
+                            el.hover(|s| s.bg(rgb(0xf3ebe1)).border_color(rgb(LINE_STRONG)))
                         })
                         .when(busy, |el| el.opacity(0.6))
                         .text_size(px(12.5))

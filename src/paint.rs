@@ -8,7 +8,7 @@ use image::{
 };
 use tiny_skia::*;
 
-use crate::model::{BG_H, BG_W, CORNERS, FRAME_HANDLES, InsertRect, Item, ROT_OFFSET, Style};
+use crate::model::{CORNERS, DocCanvas, FRAME_HANDLES, InsertRect, Item, ROT_OFFSET, Style};
 
 pub const ACCENT: (u8, u8, u8) = (174, 90, 71);
 const SHADOW_PAD: f32 = 60.0;
@@ -403,10 +403,16 @@ fn insert_mask(doc_w: u32, doc_h: u32, ppu: f32, insert: InsertRect) -> Option<M
     Some(mask)
 }
 
-fn outside_insert_mask(doc_w: u32, doc_h: u32, ppu: f32, insert: InsertRect) -> Option<Mask> {
+fn outside_insert_mask(
+    doc_w: u32,
+    doc_h: u32,
+    ppu: f32,
+    insert: InsertRect,
+    page: DocCanvas,
+) -> Option<Mask> {
     let mut mask = Mask::new(doc_w, doc_h)?;
     let mut pb = PathBuilder::new();
-    pb.push_rect(Rect::from_xywh(0.0, 0.0, BG_W, BG_H)?);
+    pb.push_rect(Rect::from_xywh(0.0, 0.0, page.w, page.h)?);
     if let Some(inner) = Rect::from_xywh(insert.x, insert.y, insert.w, insert.h) {
         pb.push_rect(inner);
     }
@@ -423,13 +429,13 @@ fn outside_insert_mask(doc_w: u32, doc_h: u32, ppu: f32, insert: InsertRect) -> 
 /// Flat document render used for export, batch preview and thumbnails.
 pub fn render_document(
     unit: f32,
+    page: DocCanvas,
     frame: Option<&FrameArt>,
     photos: &[PlacedPhoto<'_>],
     clip_to_frame: bool,
     insert: InsertRect,
 ) -> Pixmap {
-    let w = ((BG_W * unit).round().max(1.0)) as u32;
-    let h = ((BG_H * unit).round().max(1.0)) as u32;
+    let (w, h) = page.pixel_size(unit);
     let mut canvas = Pixmap::new(w, h).unwrap();
     canvas.fill(color(255, 255, 255, 1.0));
     if let Some(frame) = frame {
@@ -477,7 +483,7 @@ pub fn render_document(
                         None,
                     );
                 }
-            } else if let Some(outer) = outside_insert_mask(w, h, unit, insert) {
+            } else if let Some(outer) = outside_insert_mask(w, h, unit, insert, page) {
                 canvas.draw_pixmap(
                     0,
                     0,
@@ -777,6 +783,7 @@ pub fn paint_insert_editor(
     origin_y: f32,
     unit: f32,
     dpr: f32,
+    page: DocCanvas,
     rect: InsertRect,
     active_handle: Option<usize>,
     hover_handle: Option<usize>,
@@ -784,8 +791,8 @@ pub fn paint_insert_editor(
     let accent = color(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
     let canvas_x = origin_x;
     let canvas_y = origin_y;
-    let canvas_w = BG_W * unit;
-    let canvas_h = BG_H * unit;
+    let canvas_w = page.w * unit;
+    let canvas_h = page.h * unit;
     let rx = origin_x + rect.x * unit;
     let ry = origin_y + rect.y * unit;
     let rw = rect.w * unit;
@@ -893,6 +900,7 @@ pub fn render_shell(
     shell_margin_px: f32,
     unit: f32,
     dpr: f32,
+    page: DocCanvas,
     scaled_frame: Option<&FrameArt>,
     photos: &[PlacedPhoto<'_>],
     clip_to_frame: bool,
@@ -900,8 +908,7 @@ pub fn render_shell(
     overlay: Option<&OverlayState<'_>>,
 ) -> Pixmap {
     let mut canvas = Pixmap::new(shell_w, shell_h).unwrap();
-    let doc_w = ((BG_W * unit).round().max(1.0)) as u32;
-    let doc_h = ((BG_H * unit).round().max(1.0)) as u32;
+    let (doc_w, doc_h) = page.pixel_size(unit);
     let ox = origin_x.round();
     let oy = origin_y.round();
 
@@ -986,7 +993,7 @@ pub fn render_shell(
                     );
                 }
             } else if let Some(outer) =
-                outside_insert_mask_with_origin(shell_w, shell_h, ox, oy, unit, insert)
+                outside_insert_mask_with_origin(shell_w, shell_h, ox, oy, unit, insert, page)
             {
                 canvas.draw_pixmap(
                     ox as i32,
@@ -1031,10 +1038,11 @@ fn outside_insert_mask_with_origin(
     oy: f32,
     ppu: f32,
     insert: InsertRect,
+    page: DocCanvas,
 ) -> Option<Mask> {
     let mut mask = Mask::new(w, h)?;
     let mut pb = PathBuilder::new();
-    pb.push_rect(Rect::from_xywh(0.0, 0.0, BG_W, BG_H)?);
+    pb.push_rect(Rect::from_xywh(0.0, 0.0, page.w, page.h)?);
     if let Some(inner) = Rect::from_xywh(insert.x, insert.y, insert.w, insert.h) {
         pb.push_rect(inner);
     }
@@ -1148,16 +1156,17 @@ pub struct ExportPhotoSpec {
     pub style: Style,
 }
 
-/// Composes a flat document at `scale` (1.0 = 1181×1748, 2.0 = 2362×3496).
+/// Composes a flat document at `scale` (1.0 = canvas native size, e.g. 1181×1748 portrait
+/// or 1748×1183 landscape depending on the active frame).
 pub fn compose_document(
     scale: f32,
+    page: DocCanvas,
     frame: Option<&FrameArt>,
     photos: &[ExportPhotoSpec],
     clip_to_frame: bool,
     insert: InsertRect,
 ) -> Pixmap {
-    let w = ((BG_W * scale).round().max(1.0)) as u32;
-    let h = ((BG_H * scale).round().max(1.0)) as u32;
+    let (w, h) = page.pixel_size(scale);
     let scaled_frame = frame.map(|f| {
         let pixmap = if f.pixmap.width() == w && f.pixmap.height() == h {
             (*f.pixmap).clone()
@@ -1181,19 +1190,30 @@ pub fn compose_document(
             style: p.style,
         })
         .collect();
-    render_document(scale, scaled_frame.as_ref(), &placed, clip_to_frame, insert)
+    render_document(
+        scale,
+        page,
+        scaled_frame.as_ref(),
+        &placed,
+        clip_to_frame,
+        insert,
+    )
 }
 
-/// 224×332 preview thumbnail used by the export dialog.
+/// Export-dialog preview thumbnail: long side 332 px (224×332 for the portrait canvas,
+/// landscape canvases get a landscape thumbnail).
 pub fn document_thumb(
+    page: DocCanvas,
     frame: Option<&FrameArt>,
     photos: &[ExportPhotoSpec],
     clip_to_frame: bool,
     insert: InsertRect,
 ) -> Pixmap {
-    let scale = 224.0 / BG_W;
-    let doc = compose_document(scale, frame, photos, clip_to_frame, insert);
-    resize_pixmap(&doc, 224, 332)
+    let k = 332.0 / page.w.max(page.h);
+    let doc = compose_document(k, page, frame, photos, clip_to_frame, insert);
+    let tw = ((page.w * k).round() as u32).max(1);
+    let th = ((page.h * k).round() as u32).max(1);
+    resize_pixmap(&doc, tw, th)
 }
 
 /// Illustration for the empty drop zone (two polaroid photos + plus badge), 86×64 logical px.
@@ -1414,7 +1434,9 @@ pub fn drop_art_pixmap(scale: f32) -> Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BG_H, BG_W, InsertRect, MIN_INSERT_SIDE, SAFE_H, SAFE_W, SAFE_X, SAFE_Y};
+    use crate::model::{
+        BG_H, BG_W, DocCanvas, InsertRect, MIN_INSERT_SIDE, SAFE_H, SAFE_W, SAFE_X, SAFE_Y,
+    };
 
     fn solid_pixmap(w: u32, h: u32, r: u8, g: u8, b: u8) -> Pixmap {
         let mut p = Pixmap::new(w, h).unwrap();
@@ -1432,7 +1454,14 @@ mod tests {
     #[test]
     fn empty_document_is_opaque_and_scaled() {
         let bg = bg();
-        let doc = compose_document(0.25, Some(&bg), &[], false, InsertRect::DEFAULT);
+        let doc = compose_document(
+            0.25,
+            DocCanvas::PORTRAIT,
+            Some(&bg),
+            &[],
+            false,
+            InsertRect::DEFAULT,
+        );
         assert_eq!(
             (doc.width(), doc.height()),
             ((BG_W * 0.25).round() as u32, (BG_H * 0.25).round() as u32)
@@ -1463,7 +1492,14 @@ mod tests {
                 flip_y: false,
             },
         };
-        let doc = compose_document(0.5, Some(&bg), &[spec.clone()], true, InsertRect::DEFAULT);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&bg),
+            &[spec.clone()],
+            true,
+            InsertRect::DEFAULT,
+        );
         let px = doc
             .pixel(
                 ((SAFE_X + SAFE_W / 2.0) * 0.5) as u32,
@@ -1488,7 +1524,14 @@ mod tests {
             h: BG_H,
             ..spec
         };
-        let doc = compose_document(0.5, Some(&bg), &[big], false, InsertRect::DEFAULT);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&bg),
+            &[big],
+            false,
+            InsertRect::DEFAULT,
+        );
         let outside = doc
             .pixel((40.0 * 0.5) as u32, (300.0 * 0.5) as u32)
             .unwrap();
@@ -1517,7 +1560,14 @@ mod tests {
                 flip_y: false,
             },
         };
-        let doc = compose_document(0.4, Some(&bg), &[spec], true, InsertRect::DEFAULT);
+        let doc = compose_document(
+            0.4,
+            DocCanvas::PORTRAIT,
+            Some(&bg),
+            &[spec],
+            true,
+            InsertRect::DEFAULT,
+        );
         assert!(doc.data().chunks_exact(4).all(|px| px[3] == 255));
         let center = doc
             .pixel(
@@ -1531,7 +1581,14 @@ mod tests {
     #[test]
     fn encodes_png_and_jpeg() {
         let bg = bg();
-        let doc = compose_document(0.2, Some(&bg), &[], false, InsertRect::DEFAULT);
+        let doc = compose_document(
+            0.2,
+            DocCanvas::PORTRAIT,
+            Some(&bg),
+            &[],
+            false,
+            InsertRect::DEFAULT,
+        );
         let png = encode_png(&doc).unwrap();
         assert_eq!(
             &png[0..8],
@@ -1596,7 +1653,14 @@ mod tests {
                 rot,
                 style,
             };
-            let doc = compose_document(1.0 / 3.0, Some(&bg), &[spec], false, InsertRect::DEFAULT);
+            let doc = compose_document(
+                1.0 / 3.0,
+                DocCanvas::PORTRAIT,
+                Some(&bg),
+                &[spec],
+                false,
+                InsertRect::DEFAULT,
+            );
             let k = 1.0 / 3.0;
             let px = |nx: f32, ny: f32| {
                 let p = doc.pixel((nx * k) as u32, (ny * k) as u32).unwrap();
@@ -1658,7 +1722,14 @@ mod tests {
     #[test]
     fn frameless_document_has_no_frame_and_uses_full_canvas() {
         let spec = plain_spec(BG_W / 2.0, BG_H / 2.0, BG_W, BG_H);
-        let doc = compose_document(0.5, None, &[spec], true, InsertRect::FULL);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            None,
+            &[spec],
+            true,
+            InsertRect::FULL,
+        );
         let px = |nx: f32, ny: f32| {
             let p = doc.pixel((nx * 0.5) as u32, (ny * 0.5) as u32).unwrap();
             (p.red(), p.green(), p.blue())
@@ -1669,7 +1740,7 @@ mod tests {
         assert_eq!(px(BG_W - 20.0, BG_H - 20.0), (200, 80, 40));
 
         // Without any photo the frameless document is plain white.
-        let empty = compose_document(0.5, None, &[], true, InsertRect::FULL);
+        let empty = compose_document(0.5, DocCanvas::PORTRAIT, None, &[], true, InsertRect::FULL);
         let p = empty.pixel(10, 10).unwrap();
         assert_eq!((p.red(), p.green(), p.blue()), (255, 255, 255));
     }
@@ -1694,7 +1765,14 @@ mod tests {
             h: 400.0,
         };
         let spec = plain_spec(BG_W / 2.0, BG_H / 2.0, BG_W, BG_H);
-        let doc = compose_document(0.5, Some(&frame), &[spec], true, insert);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&frame),
+            &[spec],
+            true,
+            insert,
+        );
         let px = |nx: f32, ny: f32| {
             let p = doc.pixel((nx * 0.5) as u32, (ny * 0.5) as u32).unwrap();
             (p.red(), p.green(), p.blue())
@@ -1710,7 +1788,7 @@ mod tests {
         assert_eq!(px(250.0, 195.0), (90, 60, 40));
         assert_eq!(px(250.0, 605.0), (90, 60, 40));
         // The opaque artwork is only the frame: uncovered parts of the insert stay white.
-        let empty = compose_document(0.5, Some(&frame), &[], true, insert);
+        let empty = compose_document(0.5, DocCanvas::PORTRAIT, Some(&frame), &[], true, insert);
         let inside = empty.pixel(125, 200).unwrap();
         assert_eq!(
             (inside.red(), inside.green(), inside.blue()),
@@ -1722,12 +1800,26 @@ mod tests {
             (90, 60, 40)
         );
         let small = plain_spec(250.0, 400.0, 100.0, 100.0);
-        let gapped = compose_document(0.5, Some(&frame), &[small], true, insert);
+        let gapped = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&frame),
+            &[small],
+            true,
+            insert,
+        );
         let gap = gapped.pixel(60, 120).unwrap();
         assert_eq!((gap.red(), gap.green(), gap.blue()), (255, 255, 255));
         // With clipping disabled the photo sits above the frame.
         let spec = plain_spec(BG_W / 2.0, BG_H / 2.0, BG_W, BG_H);
-        let doc = compose_document(0.5, Some(&frame), &[spec], false, insert);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&frame),
+            &[spec],
+            false,
+            insert,
+        );
         let p = doc.pixel(20, 20).unwrap();
         assert_eq!((p.red(), p.green(), p.blue()), (200, 80, 40));
     }
@@ -1750,6 +1842,7 @@ mod tests {
         let spec = plain_spec(300.0, 450.0, 120.0, 140.0);
         let expected = compose_document(
             scale,
+            DocCanvas::PORTRAIT,
             Some(&frame),
             std::slice::from_ref(&spec),
             true,
@@ -1773,6 +1866,7 @@ mod tests {
             0.0,
             scale,
             1.0,
+            DocCanvas::PORTRAIT,
             Some(&frame),
             &placed,
             true,
@@ -1807,7 +1901,14 @@ mod tests {
         };
         let insert = InsertRect::FULL;
         let spec = plain_spec(BG_W / 2.0, BG_H / 2.0, BG_W, BG_H);
-        let doc = compose_document(0.5, Some(&frame), &[spec], true, insert);
+        let doc = compose_document(
+            0.5,
+            DocCanvas::PORTRAIT,
+            Some(&frame),
+            &[spec],
+            true,
+            insert,
+        );
         let px = |nx: f32, ny: f32| {
             let p = doc.pixel((nx * 0.5) as u32, (ny * 0.5) as u32).unwrap();
             (p.red(), p.green(), p.blue())
@@ -1868,7 +1969,17 @@ mod tests {
             h: 600.0,
         };
         // unit = 0.5 → rect spans (100,150)-(300,450) in the 400×400 canvas buffer.
-        paint_insert_editor(&mut canvas, 0.0, 0.0, 0.5, 1.0, rect, Some(2), None);
+        paint_insert_editor(
+            &mut canvas,
+            0.0,
+            0.0,
+            0.5,
+            1.0,
+            DocCanvas::PORTRAIT,
+            rect,
+            Some(2),
+            None,
+        );
         let outside = canvas.pixel(10, 10).unwrap();
         assert!(outside.red() < 200, "outside should be dimmed: {outside:?}");
         let inside = canvas.pixel(200, 300).unwrap();
@@ -1892,7 +2003,51 @@ mod tests {
         assert_eq!(InsertRect::FULL.x, 0.0);
         assert_eq!(InsertRect::FULL.w, BG_W);
         assert_eq!(InsertRect::FULL.h, BG_H);
-        assert!(InsertRect::DEFAULT.normalized() == InsertRect::DEFAULT);
+        assert!(InsertRect::DEFAULT.normalized(DocCanvas::PORTRAIT) == InsertRect::DEFAULT);
         assert!(MIN_INSERT_SIDE > 0.0);
+    }
+
+    #[test]
+    fn landscape_canvas_composes_landscape_document_and_thumbnail() {
+        let page = DocCanvas::for_frame(1085, 734);
+        assert_eq!((page.w, page.h), (1748.0, 1183.0));
+        // Opaque 1085×734 frame art (aspect matches the canvas) fills the landscape canvas.
+        let frame = FrameArt {
+            pixmap: Arc::new(solid_pixmap(1085, 734, 90, 60, 40)),
+            cutout: false,
+        };
+        let insert = InsertRect {
+            x: 100.0,
+            y: 100.0,
+            w: 1548.0,
+            h: 983.0,
+        };
+        let spec = plain_spec(874.0, 591.5, 400.0, 300.0);
+        let doc = compose_document(1.0, page, Some(&frame), &[spec], true, insert);
+        assert_eq!((doc.width(), doc.height()), (1748, 1183));
+        // Center (inside the insert) shows the photo.
+        let center = doc.pixel(874, 591).unwrap();
+        assert_eq!((center.red(), center.green(), center.blue()), (200, 80, 40));
+        // Outside the insert the frame covers the photo.
+        let edge = doc.pixel(40, 40).unwrap();
+        assert_eq!((edge.red(), edge.green(), edge.blue()), (90, 60, 40));
+        // 2× export doubles both sides.
+        let doc2 = compose_document(2.0, page, Some(&frame), &[], true, insert);
+        assert_eq!((doc2.width(), doc2.height()), (3496, 2366));
+        // Export dialog thumbnail keeps the landscape aspect (long side 332).
+        let thumb = document_thumb(page, Some(&frame), &[], true, insert);
+        assert_eq!((thumb.width(), thumb.height()), (332, 225));
+        // The frame in a full-canvas insert still shows the photo everywhere inside.
+        let free = compose_document(
+            1.0,
+            page,
+            None,
+            &[plain_spec(874.0, 591.5, 1748.0, 1183.0)],
+            true,
+            page.full(),
+        );
+        assert_eq!(free.width(), 1748);
+        let corner = free.pixel(10, 10).unwrap();
+        assert_eq!((corner.red(), corner.green(), corner.blue()), (200, 80, 40));
     }
 }

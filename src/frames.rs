@@ -5,12 +5,22 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use tiny_skia::Pixmap;
 
-use crate::model::{BG_H, BG_W, InsertRect};
+use crate::model::{DocCanvas, InsertRect};
 use crate::paint::{self, FrameArt};
 
 pub const FRAME_THUMB_W: u32 = 96;
 pub const FRAME_THUMB_H: u32 = 142;
 pub const FRAME_IMAGE_MAX: u32 = 2400;
+
+/// Preview card size for a frame artwork: landscape artwork gets a landscape card.
+pub fn frame_thumb_pixmap_for(pixmap: &Pixmap) -> Pixmap {
+    let (tw, th) = if pixmap.width() > pixmap.height() {
+        (FRAME_THUMB_H, FRAME_THUMB_W)
+    } else {
+        (FRAME_THUMB_W, FRAME_THUMB_H)
+    };
+    paint::frame_thumb_pixmap(pixmap, tw, th)
+}
 
 #[derive(Clone)]
 pub struct CustomFrame {
@@ -44,15 +54,12 @@ impl PartialEq for CustomFrame {
 
 impl CustomFrame {
     pub fn new(id: String, name: String, insert: InsertRect, art: FrameArt) -> Self {
-        let thumb = paint::render_image_from_pixmap(&paint::frame_thumb_pixmap(
-            &art.pixmap,
-            FRAME_THUMB_W,
-            FRAME_THUMB_H,
-        ));
+        let canvas = DocCanvas::for_frame(art.pixmap.width(), art.pixmap.height());
+        let thumb = paint::render_image_from_pixmap(&frame_thumb_pixmap_for(&art.pixmap));
         Self {
             id,
             name,
-            insert: insert.normalized(),
+            insert: insert.normalized(canvas),
             art,
             thumb,
         }
@@ -117,20 +124,22 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn meta_text(name: &str, insert: InsertRect) -> String {
+pub fn meta_text(name: &str, insert: InsertRect, canvas: DocCanvas) -> String {
     let clean = name.replace(['\n', '\r'], " ");
     format!(
-        "name={}\nx={}\ny={}\nw={}\nh={}\n",
-        clean, insert.x, insert.y, insert.w, insert.h
+        "name={}\nx={}\ny={}\nw={}\nh={}\ncw={}\nch={}\n",
+        clean, insert.x, insert.y, insert.w, insert.h, canvas.w, canvas.h
     )
 }
 
-pub fn parse_meta(text: &str) -> (Option<String>, Option<InsertRect>) {
+pub fn parse_meta(text: &str) -> (Option<String>, Option<InsertRect>, Option<DocCanvas>) {
     let mut name: Option<String> = None;
     let mut x = None;
     let mut y = None;
     let mut w = None;
     let mut h = None;
+    let mut cw = None;
+    let mut ch = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -142,14 +151,22 @@ pub fn parse_meta(text: &str) -> (Option<String>, Option<InsertRect>) {
             "y" => y = value.parse::<f32>().ok(),
             "w" => w = value.parse::<f32>().ok(),
             "h" => h = value.parse::<f32>().ok(),
+            "cw" => cw = value.parse::<f32>().ok(),
+            "ch" => ch = value.parse::<f32>().ok(),
             _ => {}
         }
     }
-    let insert = match (x, y, w, h) {
-        (Some(x), Some(y), Some(w), Some(h)) => Some(InsertRect { x, y, w, h }.normalized()),
+    let canvas = match (cw, ch) {
+        (Some(cw), Some(ch)) if cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0 => {
+            Some(DocCanvas { w: cw, h: ch })
+        }
         _ => None,
     };
-    (name.filter(|n| !n.trim().is_empty()), insert)
+    let insert = match (x, y, w, h) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some(InsertRect { x, y, w, h }),
+        _ => None,
+    };
+    (name.filter(|n| !n.trim().is_empty()), insert, canvas)
 }
 
 pub fn load_custom_frames() -> Vec<CustomFrame> {
@@ -187,11 +204,20 @@ pub fn load_custom_frames_from(root: &Path) -> Vec<CustomFrame> {
             continue;
         }
         let pixmap = Arc::new(paint::premultiply_rgba(&rgba));
+        let canvas = DocCanvas::for_frame(w, h);
         let detected = detect_insert_rect(&pixmap);
         let cutout = detected.is_some();
-        let (name, insert) = parse_meta(&meta);
+        let (name, insert, meta_canvas) = parse_meta(&meta);
         let Some(insert) = insert else {
             continue;
+        };
+        let insert = match meta_canvas {
+            Some(src) if (src.w - canvas.w).abs() < 0.5 && (src.h - canvas.h).abs() < 0.5 => {
+                insert.normalized(canvas)
+            }
+            // Legacy meta.txt (portrait canvas coordinates) or a frame whose canvas changed:
+            // re-project the rect through the artwork's normalized coordinates.
+            other => remap_insert(insert, other.unwrap_or(DocCanvas::PORTRAIT), canvas, w, h),
         };
         let name = name
             .map(|n| clean_frame_name(&n))
@@ -230,7 +256,8 @@ pub fn save_custom_frame_in(
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建目录：{e}"))?;
     let png = paint::encode_png(&art.pixmap)?;
     std::fs::write(dir.join("frame.png"), png).map_err(|e| format!("写入相框图片失败：{e}"))?;
-    let meta = meta_text(&clean_frame_name(name), insert.normalized());
+    let canvas = DocCanvas::for_frame(art.pixmap.width(), art.pixmap.height());
+    let meta = meta_text(&clean_frame_name(name), insert.normalized(canvas), canvas);
     std::fs::write(dir.join("meta.txt"), meta).map_err(|e| format!("写入相框信息失败：{e}"))?;
     Ok(())
 }
@@ -277,20 +304,45 @@ pub fn frame_dir_exists(id: &str) -> bool {
     valid_id(id) && frames_root().join(id).exists()
 }
 
+/// Maps an insert rect from one canvas coordinate system to another, assuming the artwork is
+/// uniformly scaled and centered to fit each canvas (the same placement `scale_frame` uses).
+fn remap_insert(rect: InsertRect, src: DocCanvas, dst: DocCanvas, fw: u32, fh: u32) -> InsertRect {
+    let fw = fw.max(1) as f32;
+    let fh = fh.max(1) as f32;
+    let fit = |c: DocCanvas| {
+        let s = (c.w / fw).min(c.h / fh);
+        (s, (c.w - fw * s) / 2.0, (c.h - fh * s) / 2.0)
+    };
+    let (ss, sox, soy) = fit(src);
+    let (ds, dox, doy) = fit(dst);
+    let map = |x: f32, y: f32| (dox + (x - sox) / ss * ds, doy + (y - soy) / ss * ds);
+    let (x0, y0) = map(rect.x, rect.y);
+    let (x1, y1) = map(rect.right(), rect.bottom());
+    InsertRect {
+        x: x0.round(),
+        y: y0.round(),
+        w: (x1 - x0).round(),
+        h: (y1 - y0).round(),
+    }
+    .normalized(dst)
+}
+
 /// Finds the transparent opening in a frame artwork (the connected transparent region
 /// containing the canvas center, or the transparent pixel nearest to it) and maps it into
-/// canvas coordinates. Returns `None` when the artwork has no usable opening.
+/// the frame canvas (orientation and aspect follow the artwork). Returns `None` when the
+/// artwork has no usable opening.
 pub fn detect_insert_rect(img: &Pixmap) -> Option<InsertRect> {
     let iw = img.width();
     let ih = img.height();
     if iw == 0 || ih == 0 {
         return None;
     }
+    let canvas = DocCanvas::for_frame(iw, ih);
     let fw = iw as f32;
     let fh = ih as f32;
-    let scale = (BG_W / fw).min(BG_H / fh);
-    let off_x = (BG_W - fw * scale) / 2.0;
-    let off_y = (BG_H - fh * scale) / 2.0;
+    let scale = (canvas.w / fw).min(canvas.h / fh);
+    let off_x = (canvas.w - fw * scale) / 2.0;
+    let off_y = (canvas.h - fh * scale) / 2.0;
     let pixels = img.pixels();
     const ALPHA_THRESHOLD: u8 = 24;
 
@@ -356,11 +408,11 @@ pub fn detect_insert_rect(img: &Pixmap) -> Option<InsertRect> {
         w: (x1 - x0).round(),
         h: (y1 - y0).round(),
     }
-    .normalized();
+    .normalized(canvas);
     if rect.w < 80.0 || rect.h < 80.0 {
         return None;
     }
-    if rect.w * rect.h < BG_W * BG_H * 0.03 {
+    if rect.w * rect.h < canvas.w * canvas.h * 0.03 {
         return None;
     }
     Some(rect)
@@ -406,13 +458,18 @@ mod tests {
             w: 600.0,
             h: 900.25,
         };
-        let text = meta_text("我的\n相框", insert);
-        let (name, parsed) = parse_meta(&text);
+        let text = meta_text("我的\n相框", insert, DocCanvas::PORTRAIT);
+        let (name, parsed, canvas) = parse_meta(&text);
         assert_eq!(name.as_deref(), Some("我的 相框"));
         let parsed = parsed.unwrap();
         assert!((parsed.x - 120.5).abs() < 0.001);
         assert!((parsed.h - 900.25).abs() < 0.001);
+        assert_eq!(canvas, Some(DocCanvas::PORTRAIT));
         assert!(parse_meta("garbage").1.is_none());
+        // Legacy meta without canvas keys still parses its rect.
+        let (_, legacy, canvas) = parse_meta("name=旧相框\nx=1\ny=2\nw=3\nh=4\n");
+        assert!(legacy.is_some());
+        assert!(canvas.is_none());
     }
 
     #[test]
@@ -571,7 +628,7 @@ mod tests {
 
     #[test]
     fn detects_hole_on_scaled_artwork_and_ignores_outer_corners() {
-        // 600×600 artwork scaled (contain) to fit canvas → 590.5px square centered horizontally.
+        // 600×600 artwork on its square canvas (1748×1748): hole 100..500 in art pixels.
         let mut rgba = image::RgbaImage::from_pixel(600, 600, image::Rgba([180, 140, 100, 255]));
         for y in 100..500 {
             for x in 100..500 {
@@ -586,13 +643,73 @@ mod tests {
         }
         let pix = premultiply_rgba(&rgba);
         let rect = detect_insert_rect(&pix).unwrap();
-        let scale = BG_W / 600.0;
-        let off_x = (BG_W - 600.0 * scale) / 2.0;
-        let off_y = (BG_H - 600.0 * scale) / 2.0;
+        let canvas = DocCanvas::for_frame(600, 600);
+        let scale = canvas.w / 600.0;
+        let off_x = (canvas.w - 600.0 * scale) / 2.0;
+        let off_y = (canvas.h - 600.0 * scale) / 2.0;
         assert!((rect.x - (off_x + 100.0 * scale)).abs() <= 2.0, "{rect:?}");
         assert!((rect.y - (off_y + 100.0 * scale)).abs() <= 2.0, "{rect:?}");
         assert!((rect.w - 400.0 * scale).abs() <= 4.0, "{rect:?}");
         assert!((rect.h - 400.0 * scale).abs() <= 4.0, "{rect:?}");
+    }
+
+    #[test]
+    fn landscape_artwork_detects_hole_in_landscape_canvas() {
+        // 1085×734 landscape artwork with a transparent opening at (50, 46)-(1040, 660).
+        let pix = frame_pixmap(1085, 734, Some((50, 46, 990, 614)));
+        let canvas = DocCanvas::for_frame(1085, 734);
+        assert_eq!((canvas.w, canvas.h), (1748.0, 1183.0));
+        let rect = detect_insert_rect(&pix).unwrap();
+        let k = canvas.w / 1085.0;
+        assert!((rect.x - 50.0 * k).abs() <= 2.0, "{rect:?}");
+        assert!((rect.y - 46.0 * k).abs() <= 2.0, "{rect:?}");
+        assert!((rect.w - 990.0 * k).abs() <= 3.0, "{rect:?}");
+        assert!((rect.h - 614.0 * k).abs() <= 3.0, "{rect:?}");
+        assert!(rect.w > canvas.w * 0.85 && rect.h > canvas.h * 0.8);
+    }
+
+    #[test]
+    fn legacy_portrait_meta_is_remapped_for_landscape_frames() {
+        let root = temp_root("legacy-landscape");
+        let pix = frame_pixmap(1085, 734, Some((50, 46, 990, 614)));
+        // Legacy meta recorded in portrait canvas coordinates (no cw/ch keys).
+        let legacy_scale = (crate::model::BG_W / 1085.0).min(crate::model::BG_H / 734.0);
+        let off_y = (crate::model::BG_H - 734.0 * legacy_scale) / 2.0;
+        let legacy = InsertRect {
+            x: (50.0 * legacy_scale).round(),
+            y: (off_y + 46.0 * legacy_scale).round(),
+            w: (990.0 * legacy_scale).round(),
+            h: (614.0 * legacy_scale).round(),
+        };
+        let dir = root.join("f-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("frame.png"), paint::encode_png(&pix).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("meta.txt"),
+            format!(
+                "name=横版\nx={}\ny={}\nw={}\nh={}\n",
+                legacy.x, legacy.y, legacy.w, legacy.h
+            ),
+        )
+        .unwrap();
+        let loaded = load_custom_frames_from(&root);
+        assert_eq!(loaded.len(), 1);
+        let insert = loaded[0].insert;
+        // 990 art px wide of 1085 → 1595 canvas px wide of 1748.
+        assert!(
+            (insert.w - 990.0 / 1085.0 * 1748.0).abs() <= 3.0,
+            "{insert:?}"
+        );
+        assert!(
+            (insert.h - 614.0 / 734.0 * 1183.0).abs() <= 3.0,
+            "{insert:?}"
+        );
+        assert!(insert.x >= 0.0 && insert.right() <= 1748.0);
+        assert!(insert.y >= 0.0 && insert.bottom() <= 1183.0);
+        // Landscape frames get a landscape thumbnail card.
+        let thumb_size = loaded[0].thumb.size(0);
+        assert!(thumb_size.width.0 > thumb_size.height.0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
