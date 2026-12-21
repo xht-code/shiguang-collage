@@ -98,6 +98,7 @@ pub struct PrintUi {
     pub preset: &'static PrintPreset,
     pub fit: FitMode,
     pub printers: Vec<String>,
+    pub printer_online: HashMap<String, bool>,
     pub printer: Option<String>,
     pub printer_open: bool,
     pub copies: u32,
@@ -2655,6 +2656,7 @@ impl CollageApp {
         let preset = &print::PRESETS[0];
         let thumb = paint::render_image_from_pixmap(&self.print_preview_pixmap(preset, preset.fit));
         let printers = native_print::printer_names();
+        let printer_online = native_print::printer_statuses();
         let printer = native_print::default_printer_name()
             .filter(|name| printers.contains(name))
             .or_else(|| printers.first().cloned());
@@ -2662,6 +2664,7 @@ impl CollageApp {
             preset,
             fit: preset.fit,
             printers,
+            printer_online,
             printer,
             printer_open: false,
             copies: 1,

@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use crate::app::*;
 use crate::model::*;
+use crate::native_print;
 use crate::paint::{self, FrameArt, OverlayState, PlacedPhoto};
 use crate::print::{self, FitMode, PrintPreset};
 
@@ -3216,9 +3217,30 @@ impl CollageApp {
             preset_cards.push(preset_card(p, cx));
         }
 
+        let status_badge = |online: bool| {
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(if online { SAGE } else { FAINT })),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(MUTED))
+                        .child(if online { "在线" } else { "离线" }),
+                )
+        };
+
         let mut printer_options: Vec<Stateful<Div>> = Vec::new();
         for (i, name) in ui.printers.iter().enumerate() {
             let selected = ui.printer.as_deref() == Some(name.as_str());
+            let online = ui.printer_online.get(name).copied().unwrap_or(true);
             let value = name.clone();
             printer_options.push(
                 div()
@@ -3240,6 +3262,8 @@ impl CollageApp {
                     })
                     .text_color(if selected { rgb(ACCENT_DEEP) } else { rgb(INK_SOFT) })
                     .child(value.clone())
+                    .child(div().flex_1())
+                    .child(status_badge(online))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         if let Some(p) = this.print.as_mut() {
                             if !p.busy {
@@ -3281,17 +3305,26 @@ impl CollageApp {
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .overflow_hidden()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(INK))
                     .child(ui.printer.clone().unwrap_or_else(|| "系统默认打印机".into())),
             )
             .when(!ui.printers.is_empty(), |el| {
-                el.cursor_pointer().child(
-                    Icon::new(IconName::ChevronDown)
-                        .size(px(13.))
-                        .text_color(rgb(MUTED)),
-                )
+                let online = ui
+                    .printer
+                    .as_ref()
+                    .and_then(|name| ui.printer_online.get(name))
+                    .copied()
+                    .unwrap_or(true);
+                el.cursor_pointer()
+                    .child(status_badge(online))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(13.))
+                            .text_color(rgb(MUTED)),
+                    )
             });
 
         let printer_popover = gpui_kit::base::Popover::new("print-printer-popover")
@@ -3303,6 +3336,9 @@ impl CollageApp {
                 if let Some(p) = this.print.as_mut() {
                     if !p.printers.is_empty() && !p.busy {
                         p.printer_open = *open;
+                        if *open {
+                            p.printer_online = native_print::printer_statuses();
+                        }
                     }
                 }
                 cx.refresh_windows();

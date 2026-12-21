@@ -37,6 +37,41 @@ pub fn printer_names() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn printer_statuses() -> std::collections::HashMap<String, bool> {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    let mut map = HashMap::new();
+    let Ok(output) = Command::new("lpstat").args(["-l", "-p"]).output() else {
+        return map;
+    };
+    if !output.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut blocks: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            blocks.push(line.to_string());
+        } else if let Some(block) = blocks.last_mut() {
+            block.push('\n');
+            block.push_str(line);
+        }
+    }
+    for name in printer_names() {
+        if let Some(block) = blocks.iter().find(|b| b.contains(&name)) {
+            map.insert(name, !block.contains("offline-report"));
+        }
+    }
+    map
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn printer_statuses() -> std::collections::HashMap<String, bool> {
+    std::collections::HashMap::new()
+}
+
+#[cfg(target_os = "macos")]
 pub fn default_printer_name() -> Option<String> {
     use objc2_app_kit::NSPrintInfo;
     NSPrintInfo::defaultPrinter().map(|p| p.name().to_string())
