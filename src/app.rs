@@ -24,6 +24,9 @@ pub const STAGE_PAD_TOP: f32 = 54.0;
 pub const STAGE_PAD_BOTTOM: f32 = 52.0;
 pub const MIN_ZOOM: f32 = 0.6;
 pub const MAX_ZOOM: f32 = 3.0;
+pub const ZOOM_SETTLE_CLICK_MS: u64 = 50;
+pub const ZOOM_SETTLE_GESTURE_MS: u64 = 100;
+const ZOOM_SETTLE_POLL_MS: u64 = 16;
 
 pub struct PhotoAsset {
     pub name: String,
@@ -150,6 +153,23 @@ pub enum DragKind {
         moved: bool,
         deselect_on_click: bool,
     },
+    /// Reframing mode: drag inside the card to slide the photo within its crop window.
+    CropPan {
+        start_nx: f32,
+        start_ny: f32,
+        start_crop_x: f32,
+        start_crop_y: f32,
+        moved: bool,
+    },
+    /// Reframing mode: drag a corner to zoom the photo inside the fixed card.
+    CropZoom {
+        corner: usize,
+        start_zoom: f32,
+        start_crop_x: f32,
+        start_crop_y: f32,
+        start_dist: f32,
+        moved: bool,
+    },
 }
 
 pub struct DragState {
@@ -169,9 +189,13 @@ pub struct AnimState {
 
 pub struct CachedScene {
     pub key: u64,
+    pub content_key: u64,
+    pub content_key_without_hover: u64,
     pub image: Arc<RenderImage>,
     pub scale: f32,
     pub wg: WorldGeom,
+    /// World-space CSS rect covered by the bitmap; `None` means the whole world.
+    pub view: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +262,7 @@ pub enum SliderKind {
     Rot,
     Radius,
     Border,
+    CropZoom,
     BatchMargin,
     BatchRadius,
     BatchBorder,
@@ -339,6 +364,8 @@ pub struct CollageApp {
     pub items: Vec<Item>,
     pub selected_id: Option<ItemId>,
     pub hover_id: Option<ItemId>,
+    /// Photo being reframed: drag pans the photo, corners zoom it inside the fixed card.
+    pub crop_edit: Option<ItemId>,
     pub layout: LayoutKind,
     pub gap: f32,
     pub margin: f32,
@@ -375,8 +402,10 @@ pub struct CollageApp {
     pub drop_art: Arc<RenderImage>,
     pub zooming: bool,
     pub last_zoom_event: Instant,
+    pub zoom_settle_ms: u64,
     pub scene: Option<CachedScene>,
     pub scene_job: Option<u64>,
+    pub scene_job_preview: bool,
     pub scene_job_seq: u64,
     pub bg_scaled_cache: Option<(u64, u32, u32, Arc<Pixmap>)>,
     pub toasts: Vec<Toast>,
@@ -425,6 +454,7 @@ impl CollageApp {
             items: Vec::new(),
             selected_id: None,
             hover_id: None,
+            crop_edit: None,
             layout: LayoutKind::Grid,
             gap: DEFAULT_GAP,
             margin: DEFAULT_MARGIN,
@@ -461,8 +491,10 @@ impl CollageApp {
             drop_art,
             zooming: false,
             last_zoom_event: Instant::now(),
+            zoom_settle_ms: ZOOM_SETTLE_GESTURE_MS,
             scene: None,
             scene_job: None,
+            scene_job_preview: false,
             scene_job_seq: 0,
             bg_scaled_cache: None,
             toasts: Vec::new(),
@@ -621,6 +653,7 @@ impl CollageApp {
         self.frame_choice = snap.frame_choice.clone();
         self.hover_id = None;
         self.drag = None;
+        self.crop_edit = None;
         self.normalize_margins();
         Ok(())
     }
@@ -722,6 +755,7 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        self.crop_edit = None;
         let previous_canvas = self.canvas();
         self.frame_choice = choice;
         if self.canvas() != previous_canvas {
@@ -771,6 +805,7 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        self.crop_edit = None;
         let previous_canvas = self.canvas();
         let editor_canvas = DocCanvas::for_frame(art.art.pixmap.width(), art.art.pixmap.height());
         let canvas_changed = editor_canvas != previous_canvas;
@@ -824,6 +859,7 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        self.crop_edit = None;
         let previous_canvas = self.canvas();
         let editor_canvas =
             DocCanvas::for_frame(frame.art.pixmap.width(), frame.art.pixmap.height());
@@ -1330,7 +1366,17 @@ impl CollageApp {
     }
 
     pub fn set_zoom(&mut self, value: f32, cx: &mut Context<Self>) {
+        self.set_zoom_with_settle(value, ZOOM_SETTLE_GESTURE_MS, cx);
+    }
+
+    pub fn set_zoom_click(&mut self, value: f32, cx: &mut Context<Self>) {
+        self.set_zoom_with_settle(value, ZOOM_SETTLE_CLICK_MS, cx);
+    }
+
+    fn set_zoom_with_settle(&mut self, value: f32, settle_ms: u64, cx: &mut Context<Self>) {
         let next = ((value * 1000.0).round() / 1000.0).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_settle_ms = settle_ms;
+        self.last_zoom_event = Instant::now();
         if (next - self.zoom).abs() < 0.0005 {
             return;
         }
@@ -1342,20 +1388,21 @@ impl CollageApp {
         self.clamp_pan();
 
         // 连续缩放期间复用现有画布位图（由 GPU 拉伸显示），停手后再按新尺寸重绘清晰帧。
-        self.last_zoom_event = Instant::now();
         if !self.zooming {
             self.zooming = true;
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(40))
+                        .timer(Duration::from_millis(ZOOM_SETTLE_POLL_MS))
                         .await;
                     let cont = this
                         .update(cx, |app, cx| {
                             if !app.zooming {
                                 return false;
                             }
-                            if app.last_zoom_event.elapsed() >= Duration::from_millis(120) {
+                            if app.last_zoom_event.elapsed()
+                                >= Duration::from_millis(app.zoom_settle_ms)
+                            {
                                 app.zooming = false;
                                 cx.refresh_windows();
                                 return false;
@@ -1376,11 +1423,14 @@ impl CollageApp {
     fn hit_handle_at(&self, cx: f32, cy: f32) -> Option<HandleKind> {
         let sel = self.selected()?;
         let s = self.scale();
-        let knob = sel.local_to_native(0.0, -sel.h / 2.0 - ROT_OFFSET / s);
-        let kx = knob.0 * s;
-        let ky = knob.1 * s;
-        if ((cx - kx).powi(2) + (cy - ky).powi(2)).sqrt() <= 13.0 {
-            return Some(HandleKind::Rotate);
+        // The rotation knob is hidden while reframing; its hit area must not steal crop drags.
+        if self.crop_edit.is_none() {
+            let knob = sel.local_to_native(0.0, -sel.h / 2.0 - ROT_OFFSET / s);
+            let kx = knob.0 * s;
+            let ky = knob.1 * s;
+            if ((cx - kx).powi(2) + (cy - ky).powi(2)).sqrt() <= 13.0 {
+                return Some(HandleKind::Rotate);
+            }
         }
         for (i, c) in CORNERS.iter().enumerate() {
             let p = sel.local_to_native(c[0] * sel.w / 2.0, c[1] * sel.h / 2.0);
@@ -1418,6 +1468,9 @@ impl CollageApp {
         self.finish_animation(true);
         self.selected_id = Some(id);
         self.hover_id = None;
+        if self.crop_edit.is_some_and(|cid| cid != id) {
+            self.crop_edit = None;
+        }
         self.sync_inspector_inputs(window, cx);
         cx.refresh_windows();
     }
@@ -1429,6 +1482,7 @@ impl CollageApp {
         self.finish_animation(true);
         self.selected_id = None;
         self.hover_id = None;
+        self.crop_edit = None;
         cx.refresh_windows();
     }
 
@@ -1448,6 +1502,9 @@ impl CollageApp {
         }
         if self.hover_id == Some(id) {
             self.hover_id = None;
+        }
+        if self.crop_edit == Some(id) {
+            self.crop_edit = None;
         }
         self.drag = None;
         self.record_history();
@@ -1470,6 +1527,7 @@ impl CollageApp {
         self.items.clear();
         self.selected_id = None;
         self.hover_id = None;
+        self.crop_edit = None;
         self.drag = None;
         self.record_history();
         self.show_toast(format!("已清空 {} 张照片，可按 ⌘Z 撤销", n), false, cx);
@@ -1589,6 +1647,47 @@ impl CollageApp {
             it.shadow = !it.shadow;
         }
         self.record_history();
+    }
+
+    /* ----------------------------- crop reframing --------------------------- */
+
+    pub fn enter_crop_edit(&mut self, id: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.assets.contains_key(&id) {
+            return;
+        }
+        self.finish_animation(true);
+        self.selected_id = Some(id);
+        self.crop_edit = Some(id);
+        self.drag = None;
+        self.hover_id = None;
+        self.sync_inspector_inputs(window, cx);
+        cx.refresh_windows();
+    }
+
+    pub fn toggle_crop_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_id else { return };
+        if self.crop_edit == Some(id) {
+            self.crop_edit = None;
+            cx.refresh_windows();
+        } else {
+            self.enter_crop_edit(id, window, cx);
+        }
+    }
+
+    pub fn reset_selected_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_id else { return };
+        self.finish_animation(true);
+        let Some(it) = self.items.iter_mut().find(|it| it.id == id) else {
+            return;
+        };
+        if it.crop_zoom == 1.0 && it.crop_x == 0.0 && it.crop_y == 0.0 {
+            return;
+        }
+        it.crop_zoom = 1.0;
+        it.crop_x = 0.0;
+        it.crop_y = 0.0;
+        self.record_history();
+        cx.refresh_windows();
     }
 
     pub fn toggle_clip(&mut self) {
@@ -1783,6 +1882,66 @@ impl CollageApp {
         self.finish_animation(true);
         let cx_px = nx * s;
         let cy_px = ny * s;
+        let hit_id = self.hit_item_at(nx, ny).map(|it| it.id);
+        if ev.click_count >= 2 {
+            if let Some(id) = hit_id {
+                if self.crop_edit == Some(id) {
+                    self.crop_edit = None;
+                    self.drag = None;
+                    cx.refresh_windows();
+                } else {
+                    self.enter_crop_edit(id, window, cx);
+                }
+                return;
+            }
+        }
+        if let Some(crop_id) = self.crop_edit {
+            let corner = match self.hit_handle_at(cx_px, cy_px) {
+                Some(HandleKind::Corner(i)) => Some(i),
+                _ => None,
+            };
+            if hit_id == Some(crop_id) || corner.is_some() {
+                let Some(sel) = self.selected().cloned() else {
+                    return;
+                };
+                if sel.id != crop_id {
+                    self.enter_crop_edit(crop_id, window, cx);
+                    return;
+                }
+                let kind = match corner {
+                    Some(i) => {
+                        let dist = ((nx - sel.x).powi(2) + (ny - sel.y).powi(2))
+                            .sqrt()
+                            .max(0.001);
+                        DragKind::CropZoom {
+                            corner: i,
+                            start_zoom: sel.crop_zoom,
+                            start_crop_x: sel.crop_x,
+                            start_crop_y: sel.crop_y,
+                            start_dist: dist,
+                            moved: false,
+                        }
+                    }
+                    None => DragKind::CropPan {
+                        start_nx: nx,
+                        start_ny: ny,
+                        start_crop_x: sel.crop_x,
+                        start_crop_y: sel.crop_y,
+                        moved: false,
+                    },
+                };
+                self.drag = Some(DragState {
+                    id: sel.id,
+                    kind,
+                    guides_v: None,
+                    guides_h: None,
+                });
+                self.hover_id = None;
+                cx.refresh_windows();
+                return;
+            }
+            self.crop_edit = None;
+        }
         let handle = self.hit_handle_at(cx_px, cy_px);
         if let (Some(handle), Some(sel)) = (handle, self.selected().cloned()) {
             let kind = match handle {
@@ -2007,11 +2166,97 @@ impl CollageApp {
                 *moved = (sc - 1.0).abs() > 0.002;
                 cx.refresh_windows();
             }
+            DragKind::CropPan {
+                start_nx,
+                start_ny,
+                start_crop_x,
+                start_crop_y,
+                moved,
+            } => {
+                let id = drag.id;
+                let Some(it) = self.items.iter().find(|it| it.id == id).cloned() else {
+                    return;
+                };
+                let Some(asset) = self.assets.get(&id) else {
+                    return;
+                };
+                let (sx, sy) = crop_slack(
+                    asset.proxy.width() as f32,
+                    asset.proxy.height() as f32,
+                    it.w,
+                    it.h,
+                    it.crop_zoom,
+                );
+                let rad = it.rot.to_radians();
+                let (sin, cos) = rad.sin_cos();
+                let (dnx, dny) = (nx - *start_nx, ny - *start_ny);
+                let dlx = cos * dnx + sin * dny;
+                let dly = -sin * dnx + cos * dny;
+                if (dnx * dnx + dny * dny).sqrt() > 0.25 / s {
+                    *moved = true;
+                }
+                let mut out_x = *start_crop_x;
+                let mut out_y = *start_crop_y;
+                if sx > 0.01 {
+                    out_x = clamp(*start_crop_x + dlx / sx, -1.0, 1.0);
+                }
+                if sy > 0.01 {
+                    out_y = clamp(*start_crop_y + dly / sy, -1.0, 1.0);
+                }
+                if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+                    it.crop_x = out_x;
+                    it.crop_y = out_y;
+                }
+                cx.refresh_windows();
+            }
+            DragKind::CropZoom {
+                start_zoom,
+                start_crop_x,
+                start_crop_y,
+                start_dist,
+                moved,
+                ..
+            } => {
+                let id = drag.id;
+                let dist = self
+                    .items
+                    .iter()
+                    .find(|it| it.id == id)
+                    .map(|it| ((nx - it.x).powi(2) + (ny - it.y).powi(2)).sqrt())
+                    .unwrap_or(0.0);
+                let factor = (dist / start_dist.max(0.001)).clamp(0.05, 20.0);
+                let zoom = clamp(*start_zoom * factor, 1.0, MAX_CROP_ZOOM);
+                let dims = self
+                    .assets
+                    .get(&id)
+                    .map(|asset| (asset.proxy.width() as f32, asset.proxy.height() as f32));
+                if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+                    it.crop_zoom = zoom;
+                    if let Some((pw, ph)) = dims {
+                        let (cx, cy) = crop_zoom_around_center(
+                            *start_crop_x,
+                            *start_crop_y,
+                            *start_zoom,
+                            zoom,
+                            pw,
+                            ph,
+                            it.w,
+                            it.h,
+                        );
+                        it.crop_x = cx;
+                        it.crop_y = cy;
+                    }
+                }
+                if (zoom - *start_zoom).abs() > 0.004 {
+                    *moved = true;
+                }
+                cx.refresh_windows();
+            }
         }
     }
 
     pub fn update_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.mode == Mode::Batch || self.frame_editor.is_some() {
+        if self.mode == Mode::Batch || self.frame_editor.is_some() || self.crop_edit.is_some() {
             if self.hover_id.is_some() {
                 self.hover_id = None;
                 cx.refresh_windows();
@@ -2067,7 +2312,9 @@ impl CollageApp {
             }
             DragKind::Move { moved, .. }
             | DragKind::Rotate { moved, .. }
-            | DragKind::Resize { moved, .. } => {
+            | DragKind::Resize { moved, .. }
+            | DragKind::CropPan { moved, .. }
+            | DragKind::CropZoom { moved, .. } => {
                 if moved {
                     self.record_history();
                     self.sync_inspector_inputs(window, cx);
@@ -2123,6 +2370,7 @@ impl CollageApp {
             SliderKind::Rot | SliderKind::BatchRot => (-180.0, 180.0),
             SliderKind::Radius | SliderKind::BatchRadius => (0.0, 120.0),
             SliderKind::Border | SliderKind::BatchBorder => (0.0, 40.0),
+            SliderKind::CropZoom => (100.0, MAX_CROP_ZOOM * 100.0),
         }
     }
 
@@ -2137,6 +2385,10 @@ impl CollageApp {
             SliderKind::Rot => self.selected().map(|s| s.rot).unwrap_or(0.0),
             SliderKind::Radius => self.selected().map(|s| s.radius).unwrap_or(0.0),
             SliderKind::Border => self.selected().map(|s| s.border).unwrap_or(0.0),
+            SliderKind::CropZoom => self
+                .selected()
+                .map(|s| s.crop_zoom * 100.0)
+                .unwrap_or(100.0),
             SliderKind::BatchMargin => self.batch.margin,
             SliderKind::BatchRadius => self.batch.radius,
             SliderKind::BatchBorder => self.batch.border,
@@ -2184,6 +2436,32 @@ impl CollageApp {
                 self.finish_animation(true);
                 if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
                     it.border = value;
+                }
+            }
+            SliderKind::CropZoom => {
+                let Some(id) = self.selected_id else { return };
+                self.finish_animation(true);
+                let dims = self
+                    .assets
+                    .get(&id)
+                    .map(|asset| (asset.proxy.width() as f32, asset.proxy.height() as f32));
+                if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+                    let new_zoom = clamp(value / 100.0, 1.0, MAX_CROP_ZOOM);
+                    if let Some((pw, ph)) = dims {
+                        let (cx, cy) = crop_zoom_around_center(
+                            it.crop_x,
+                            it.crop_y,
+                            it.crop_zoom,
+                            new_zoom,
+                            pw,
+                            ph,
+                            it.w,
+                            it.h,
+                        );
+                        it.crop_x = cx;
+                        it.crop_y = cy;
+                    }
+                    it.crop_zoom = new_zoom;
                 }
             }
             SliderKind::BatchMargin => {
@@ -2515,10 +2793,16 @@ impl CollageApp {
                 shadow: false,
                 flip_x: false,
                 flip_y: false,
+                crop_zoom: 1.0,
+                crop_x: 0.0,
+                crop_y: 0.0,
             });
         }
         self.selected_id = first_id;
         self.hover_id = None;
+        if first_id.is_some() && self.crop_edit != first_id {
+            self.crop_edit = None;
+        }
         self.apply_layout(self.layout, false, false, cx);
         // While editing a frame on a different canvas the layout follows the editor canvas,
         // so a history entry here would mix canvases; the editor exit records it instead.
@@ -2675,6 +2959,7 @@ impl CollageApp {
         self.finish_animation(true);
         self.drag = None;
         self.hover_id = None;
+        self.crop_edit = None;
         self.space_down = false;
         self.mode = mode;
         self.normalize_margins();
@@ -3625,7 +3910,7 @@ impl CollageApp {
             return;
         }
         if cmd && key == "0" {
-            self.set_zoom(1.0, cx);
+            self.set_zoom_click(1.0, cx);
             cx.stop_propagation();
             return;
         }
@@ -3642,6 +3927,9 @@ impl CollageApp {
         if key == "escape" {
             if self.drag.is_some() {
                 self.end_drag(None, window, cx);
+            } else if self.crop_edit.is_some() {
+                self.crop_edit = None;
+                cx.refresh_windows();
             } else if self.mode == Mode::Collage {
                 self.deselect_item(cx);
             }
@@ -3717,6 +4005,9 @@ mod tests {
             shadow: false,
             flip_x: false,
             flip_y: false,
+            crop_zoom: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
         }
     }
 

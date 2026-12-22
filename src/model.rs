@@ -65,6 +65,7 @@ pub const THUMB_MAX_SIDE: u32 = 640;
 pub const MIN_VISIBLE_SIDE: f32 = 24.0;
 pub const MIN_SCALE: f32 = 0.1;
 pub const MAX_SCALE: f32 = 5.0;
+pub const MAX_CROP_ZOOM: f32 = 4.0;
 pub const PROXY_MAX: u32 = 1400;
 pub const DEFAULT_GAP: f32 = 14.0;
 pub const DEFAULT_MARGIN: f32 = 20.0;
@@ -302,6 +303,11 @@ pub struct Style {
     pub shadow: bool,
     pub flip_x: bool,
     pub flip_y: bool,
+    /// Zoom of the photo inside its clipped tile (1.0 = cover fit).
+    pub crop_zoom: f32,
+    /// Normalized pan of the photo inside the slack left by cover fit / crop zoom, in [-1, 1].
+    pub crop_x: f32,
+    pub crop_y: f32,
 }
 
 impl Default for Style {
@@ -312,8 +318,126 @@ impl Default for Style {
             shadow: false,
             flip_x: false,
             flip_y: false,
+            crop_zoom: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
         }
     }
+}
+
+impl Style {
+    /// Clamped, finite zoom applied to the photo inside its tile.
+    pub fn crop_zoom_eff(&self) -> f32 {
+        if self.crop_zoom.is_finite() {
+            clamp(self.crop_zoom, 1.0, MAX_CROP_ZOOM)
+        } else {
+            1.0
+        }
+    }
+
+    /// Clamped horizontal pan in the normalized range `[-1, 1]`.
+    pub fn crop_x_eff(&self) -> f32 {
+        if self.crop_x.is_finite() {
+            clamp(self.crop_x, -1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Clamped vertical pan in the normalized range `[-1, 1]`.
+    pub fn crop_y_eff(&self) -> f32 {
+        if self.crop_y.is_finite() {
+            clamp(self.crop_y, -1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Drawn photo rect inside a `w × h` tile: `(dw, dh, dx, dy)` where `dx/dy` is the top-left
+/// offset of the scaled photo relative to the tile origin.
+pub fn crop_tile_rect(
+    photo_w: f32,
+    photo_h: f32,
+    w: f32,
+    h: f32,
+    style: &Style,
+) -> (f32, f32, f32, f32) {
+    if photo_w <= 0.0 || photo_h <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return (w, h, 0.0, 0.0);
+    }
+    let cover = (w / photo_w).max(h / photo_h) * style.crop_zoom_eff();
+    let dw = photo_w * cover;
+    let dh = photo_h * cover;
+    let slack_x = ((dw - w) / 2.0).max(0.0);
+    let slack_y = ((dh - h) / 2.0).max(0.0);
+    (
+        dw,
+        dh,
+        (w - dw) / 2.0 + style.crop_x_eff() * slack_x,
+        (h - dh) / 2.0 + style.crop_y_eff() * slack_y,
+    )
+}
+
+/// Half-range, in canvas-native units, that the photo can be panned on each axis at `zoom`
+/// while still covering the whole tile.
+pub fn crop_slack(photo_w: f32, photo_h: f32, w: f32, h: f32, zoom: f32) -> (f32, f32) {
+    if photo_w <= 0.0 || photo_h <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let z = if zoom.is_finite() {
+        clamp(zoom, 1.0, MAX_CROP_ZOOM)
+    } else {
+        1.0
+    };
+    let cover = (w / photo_w).max(h / photo_h) * z;
+    (
+        ((photo_w * cover - w) / 2.0).max(0.0),
+        ((photo_h * cover - h) / 2.0).max(0.0),
+    )
+}
+
+/// Recomputes the normalized pan so the photo point at the tile center stays in place
+/// while the photo is zoomed from `start_zoom` to `new_zoom` around that center.
+pub fn crop_zoom_around_center(
+    start_x: f32,
+    start_y: f32,
+    start_zoom: f32,
+    new_zoom: f32,
+    photo_w: f32,
+    photo_h: f32,
+    w: f32,
+    h: f32,
+) -> (f32, f32) {
+    if photo_w <= 0.0 || photo_h <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return (start_x, start_y);
+    }
+    let old_zoom = if start_zoom.is_finite() {
+        clamp(start_zoom, 1.0, MAX_CROP_ZOOM)
+    } else {
+        1.0
+    };
+    let new_zoom = if new_zoom.is_finite() {
+        clamp(new_zoom, 1.0, MAX_CROP_ZOOM)
+    } else {
+        old_zoom
+    };
+    let cover = (w / photo_w).max(h / photo_h);
+    let old_cover = cover * old_zoom;
+    let new_cover = cover * new_zoom;
+    let anchored = |pan: f32, photo_side: f32, tile_side: f32| -> f32 {
+        let old_slack = ((photo_side * old_cover - tile_side) / 2.0).max(0.0);
+        let new_slack = ((photo_side * new_cover - tile_side) / 2.0).max(0.0);
+        if new_slack <= 0.01 {
+            return 0.0;
+        }
+        clamp(
+            pan * (old_slack / old_cover) / (new_slack / new_cover),
+            -1.0,
+            1.0,
+        )
+    };
+    (anchored(start_x, photo_w, w), anchored(start_y, photo_h, h))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,6 +455,9 @@ pub struct Item {
     pub shadow: bool,
     pub flip_x: bool,
     pub flip_y: bool,
+    pub crop_zoom: f32,
+    pub crop_x: f32,
+    pub crop_y: f32,
 }
 
 impl Item {
@@ -341,6 +468,9 @@ impl Item {
             shadow: self.shadow,
             flip_x: self.flip_x,
             flip_y: self.flip_y,
+            crop_zoom: self.crop_zoom,
+            crop_x: self.crop_x,
+            crop_y: self.crop_y,
         }
     }
 
@@ -376,6 +506,9 @@ pub struct ItemSnapshot {
     pub shadow: bool,
     pub flip_x: bool,
     pub flip_y: bool,
+    pub crop_zoom: f32,
+    pub crop_x: f32,
+    pub crop_y: f32,
 }
 
 impl ItemSnapshot {
@@ -394,6 +527,9 @@ impl ItemSnapshot {
             shadow: it.shadow,
             flip_x: it.flip_x,
             flip_y: it.flip_y,
+            crop_zoom: round2(it.crop_zoom),
+            crop_x: round2(it.crop_x),
+            crop_y: round2(it.crop_y),
         }
     }
 
@@ -412,6 +548,9 @@ impl ItemSnapshot {
             shadow: self.shadow,
             flip_x: self.flip_x,
             flip_y: self.flip_y,
+            crop_zoom: self.crop_zoom,
+            crop_x: self.crop_x,
+            crop_y: self.crop_y,
         }
     }
 }
@@ -561,6 +700,7 @@ fn build_grid_rows(
     area: (f32, f32, f32, f32),
     gap: f32,
     (radius, border, shadow): (f32, f32, bool),
+    lone_fills_row: bool,
 ) -> Vec<LayoutTarget> {
     let (ax, ay, aw, ah) = area;
     let mut counts = Vec::new();
@@ -579,8 +719,12 @@ fn build_grid_rows(
         let mut cell_w = base_w;
         let mut start_x = ax;
         if count == 1 && cols > 1 {
-            cell_w = aw;
-            start_x = ax;
+            if lone_fills_row {
+                cell_w = aw;
+                start_x = ax;
+            } else {
+                start_x = ax + (aw - base_w) / 2.0;
+            }
         } else if count < cols {
             let total = count as f32 * base_w + gap * (count as f32 - 1.0);
             start_x = ax + (aw - total) / 2.0;
@@ -602,8 +746,44 @@ fn build_grid_rows(
     out
 }
 
+/// Column count for a landscape cell field that keeps tiles close to a 4:3 aspect,
+/// preferring arrangements without empty slots.
+fn balanced_cols(n: usize, w: f32, h: f32, gap: f32) -> usize {
+    let mut best = 1;
+    let mut best_score = f32::INFINITY;
+    for cols in 1..=n.min(6) {
+        let rows = n.div_ceil(cols);
+        let cell_w = (w - gap * (cols - 1) as f32) / cols as f32;
+        let cell_h = (h - gap * (rows - 1) as f32) / rows as f32;
+        if cell_w <= 0.0 || cell_h <= 0.0 {
+            continue;
+        }
+        let aspect = cell_w / cell_h;
+        let empty = cols * rows - n;
+        let score = (aspect / 1.3).ln().abs() + 0.15 * empty as f32;
+        if score < best_score {
+            best_score = score;
+            best = cols;
+        }
+    }
+    best
+}
+
 fn layout_grid(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutTarget> {
-    let cols = if n <= 2 {
+    let landscape = area.w > area.h;
+    let cols = if landscape {
+        if n <= 4 {
+            2
+        } else if n <= 9 {
+            3
+        } else if n <= 16 {
+            4
+        } else if n <= 25 {
+            5
+        } else {
+            6
+        }
+    } else if n <= 2 {
         1
     } else if n <= 6 {
         2
@@ -618,7 +798,14 @@ fn layout_grid(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutT
         area.w - margin * 2.0,
         area.h - margin * 2.0,
     );
-    build_grid_rows(n, cols, inner, gap, cell_style(LayoutKind::Grid))
+    build_grid_rows(
+        n,
+        cols,
+        inner,
+        gap,
+        cell_style(LayoutKind::Grid),
+        !landscape,
+    )
 }
 
 fn layout_hero(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutTarget> {
@@ -637,9 +824,46 @@ fn layout_hero(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutT
     } else {
         0.52
     };
+    let (radius, border, shadow) = cell_style(LayoutKind::Hero);
+    if area.w > area.h {
+        // Landscape area: hero takes the left side, the rest stack in a column grid on the right.
+        let hero_w = (avail_w - gap) * hero_frac;
+        let side_w = avail_w - gap - hero_w;
+        let mut out = vec![LayoutTarget {
+            x: area.x + pad + hero_w / 2.0,
+            y: area.y + pad + avail_h / 2.0,
+            w: hero_w,
+            h: avail_h,
+            rot: 0.0,
+            border,
+            radius,
+            shadow,
+        }];
+        if rem > 0 {
+            let cols = balanced_cols(rem, side_w, avail_h, gap);
+            let side_area = (area.x + pad + hero_w + gap, area.y + pad, side_w, avail_h);
+            out.extend(build_grid_rows(
+                rem,
+                cols,
+                side_area,
+                gap,
+                (radius, border, shadow),
+                false,
+            ));
+        }
+        return out;
+    }
+    let cols = if rem <= 2 {
+        rem
+    } else if rem <= 4 {
+        2
+    } else if rem <= 9 {
+        3
+    } else {
+        4
+    };
     let hero_h = (avail_h - gap) * hero_frac;
     let bottom_h = avail_h - gap - hero_h;
-    let (radius, border, shadow) = cell_style(LayoutKind::Hero);
     let mut out = vec![LayoutTarget {
         x: area.x + pad + avail_w / 2.0,
         y: area.y + pad + hero_h / 2.0,
@@ -650,15 +874,6 @@ fn layout_hero(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutT
         radius,
         shadow,
     }];
-    let cols = if rem <= 2 {
-        rem
-    } else if rem <= 4 {
-        2
-    } else if rem <= 9 {
-        3
-    } else {
-        4
-    };
     let bottom_area = (area.x + pad, area.y + pad + hero_h + gap, avail_w, bottom_h);
     if rem > 0 {
         out.extend(build_grid_rows(
@@ -667,6 +882,7 @@ fn layout_hero(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<LayoutT
             bottom_area,
             gap,
             (radius, border, shadow),
+            true,
         ));
     }
     out
@@ -677,7 +893,19 @@ fn layout_scatter(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<Layo
     let gap_inner = 10.0 + gap;
     let avail_w = area.w - pad * 2.0;
     let avail_h = area.h - pad * 2.0;
-    let cols = if n == 2 {
+    let cols = if area.w > area.h {
+        if n <= 2 {
+            2
+        } else if n <= 6 {
+            3
+        } else if n <= 12 {
+            4
+        } else if n <= 20 {
+            5
+        } else {
+            6
+        }
+    } else if n == 2 {
         1
     } else if n <= 6 {
         2
@@ -690,7 +918,22 @@ fn layout_scatter(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<Layo
         1 => &[&[3, 2]],
         2 => &[&[3, 2], &[2, 3]],
         3 => &[&[3, 2, 2], &[2, 3, 2], &[2, 2, 3]],
-        _ => &[&[3, 2, 2, 2], &[2, 3, 2, 2], &[2, 2, 3, 2], &[2, 2, 2, 3]],
+        4 => &[&[3, 2, 2, 2], &[2, 3, 2, 2], &[2, 2, 3, 2], &[2, 2, 2, 3]],
+        5 => &[
+            &[3, 2, 2, 2, 2],
+            &[2, 3, 2, 2, 2],
+            &[2, 2, 3, 2, 2],
+            &[2, 2, 2, 3, 2],
+            &[2, 2, 2, 2, 3],
+        ],
+        _ => &[
+            &[3, 2, 2, 2, 2, 2],
+            &[2, 3, 2, 2, 2, 2],
+            &[2, 2, 3, 2, 2, 2],
+            &[2, 2, 2, 3, 2, 2],
+            &[2, 2, 2, 2, 3, 2],
+            &[2, 2, 2, 2, 2, 3],
+        ],
     };
     let col_w = (avail_w - gap_inner * (cols as f32 - 1.0)) / cols as f32;
     let mut columns: Vec<Vec<usize>> = vec![Vec::new(); cols];
@@ -699,7 +942,7 @@ fn layout_scatter(n: usize, gap: f32, margin: f32, area: InsertRect) -> Vec<Layo
     }
     let mut out: Vec<Option<LayoutTarget>> = vec![None; n];
     for (c, list) in columns.iter().enumerate() {
-        let pat = patterns[c];
+        let pat = patterns[c % patterns.len()];
         let weights: Vec<f32> = (0..list.len()).map(|j| pat[j % pat.len()] as f32).collect();
         let total: f32 = weights.iter().sum();
         let usable_h = avail_h - gap_inner * (list.len() as f32 - 1.0);
@@ -856,6 +1099,9 @@ pub fn batch_style(batch: &BatchSettings) -> Style {
         shadow: batch.shadow,
         flip_x: false,
         flip_y: false,
+        crop_zoom: 1.0,
+        crop_x: 0.0,
+        crop_y: 0.0,
     }
 }
 
@@ -1195,6 +1441,152 @@ mod tests {
     }
 
     #[test]
+    fn landscape_area_flows_horizontally() {
+        let area = InsertRect {
+            x: 59.0,
+            y: 110.0,
+            w: 1621.0,
+            h: 862.0,
+        };
+        let g2 = compute_layout(LayoutKind::Grid, 2, 14.0, 20.0, area);
+        assert!((g2[0].y - g2[1].y).abs() < 0.01);
+        assert!((g2[0].w - g2[1].w).abs() < 0.01 && g2[0].w < g2[0].h);
+        assert!(g2[1].x > g2[0].x + g2[0].w / 2.0);
+        let g3 = compute_layout(LayoutKind::Grid, 3, 14.0, 20.0, area);
+        assert_eq!(g3.len(), 3);
+        assert!((g3[2].w - g3[0].w).abs() < 0.01);
+        assert!((g3[2].x - (area.x + area.w / 2.0)).abs() < 0.01);
+        let h2 = compute_layout(LayoutKind::Hero, 2, 14.0, 20.0, area);
+        assert!(h2[0].w > h2[1].w);
+        assert!(h2[0].x < h2[1].x);
+        let s2 = compute_layout(LayoutKind::Scatter, 2, 14.0, 20.0, area);
+        assert!((s2[0].y - s2[1].y).abs() < 0.01);
+        assert!((s2[0].x - s2[1].x).abs() > 100.0);
+        let h3 = compute_layout(LayoutKind::Hero, 3, 14.0, 20.0, area);
+        assert!(h3[0].x < h3[1].x);
+        assert!((h3[1].x - h3[2].x).abs() < 0.01);
+        assert!(h3[1].y < h3[2].y);
+        assert!(
+            h3[1].w > h3[1].h,
+            "landscape hero side photos should not be squeezed into slivers: {:?}",
+            h3[1]
+        );
+        for kind in [LayoutKind::Grid, LayoutKind::Hero, LayoutKind::Scatter] {
+            for n in 1..=36 {
+                let targets = compute_layout(kind, n, 14.0, 20.0, area);
+                assert_eq!(targets.len(), n);
+                for t in &targets {
+                    assert!(
+                        target_within_area(t, area, 12.0),
+                        "{kind:?} n={n} out of bounds: {t:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crop_rect_covers_tile_and_pans_within_slack() {
+        let base = Style::default();
+        // Landscape photo (1600×1000) in a portrait tile (400×600): cover fit crops horizontally.
+        let (dw, dh, dx, dy) = crop_tile_rect(1600.0, 1000.0, 400.0, 600.0, &base);
+        assert!((dh - 600.0).abs() < 0.01 && (dw - 960.0).abs() < 0.01);
+        assert!((dx + 280.0).abs() < 0.01 && dy.abs() < 0.01);
+        // Pan to the right extreme slides the photo so its left edge meets the tile's left edge.
+        let right = Style {
+            crop_x: 1.0,
+            ..base
+        };
+        let (_, _, dx1, _) = crop_tile_rect(1600.0, 1000.0, 400.0, 600.0, &right);
+        assert!(dx1.abs() < 0.01);
+        // Zooming in enlarges the slack; pan and slack stay consistent.
+        let zoomed = Style {
+            crop_zoom: 2.0,
+            crop_x: 1.0,
+            ..base
+        };
+        let (dw2, _, dx2, _) = crop_tile_rect(1600.0, 1000.0, 400.0, 600.0, &zoomed);
+        assert!((dw2 - 1920.0).abs() < 0.01);
+        assert!(dx2.abs() < 0.01);
+        let (sx, sy) = crop_slack(1600.0, 1000.0, 400.0, 600.0, 2.0);
+        assert!((sx - 760.0).abs() < 0.01 && (sy - 300.0).abs() < 0.01);
+        // Out-of-range values are clamped instead of panicking or exposing gaps.
+        let wild = Style {
+            crop_zoom: f32::NAN,
+            crop_x: 9.0,
+            crop_y: -9.0,
+            ..base
+        };
+        let (dw3, _, dx3, dy3) = crop_tile_rect(1600.0, 1000.0, 400.0, 600.0, &wild);
+        assert!((dw3 - 960.0).abs() < 0.01 && dx3.abs() < 0.01 && dy3.abs() < 0.01);
+    }
+
+    #[test]
+    fn crop_zoom_keeps_the_center_point_fixed() {
+        let (pw, ph, w, h) = (1600.0, 1000.0, 400.0, 600.0);
+        let center_image_point = |style: &Style| -> (f32, f32) {
+            let (dw, dh, dx, dy) = crop_tile_rect(pw, ph, w, h, style);
+            ((w / 2.0 - dx) / (dw / pw), (h / 2.0 - dy) / (dh / ph))
+        };
+        let base = Style {
+            crop_zoom: 2.0,
+            crop_x: 0.4,
+            crop_y: 0.3,
+            ..Style::default()
+        };
+        let before = center_image_point(&base);
+        for zoom in [1.5f32, 2.5, 3.5] {
+            let (cx, cy) = crop_zoom_around_center(0.4, 0.3, 2.0, zoom, pw, ph, w, h);
+            let after = Style {
+                crop_zoom: zoom,
+                crop_x: cx,
+                crop_y: cy,
+                ..base
+            };
+            let point = center_image_point(&after);
+            assert!(
+                (point.0 - before.0).abs() < 0.05 && (point.1 - before.1).abs() < 0.05,
+                "zoom {zoom}: {before:?} -> {point:?}"
+            );
+            assert!(cx.abs() <= 1.0 && cy.abs() <= 1.0);
+        }
+        // Without overflow on an axis its pan collapses to centered; centered zoom stays put.
+        assert_eq!(
+            crop_zoom_around_center(0.8, -0.5, 1.0, 1.0, pw, ph, 1600.0, 1000.0),
+            (0.0, 0.0)
+        );
+        let (cx, cy) = crop_zoom_around_center(0.0, 0.0, 1.0, 2.0, pw, ph, w, h);
+        assert!(cx.abs() < 1e-4 && cy.abs() < 1e-4);
+    }
+
+    #[test]
+    fn item_snapshot_keeps_crop_reframing() {
+        let item = Item {
+            id: 7,
+            x: 300.0,
+            y: 400.0,
+            w: 500.0,
+            h: 360.0,
+            rot: 15.0,
+            base_w: 500.0,
+            base_h: 360.0,
+            border: 8.0,
+            radius: 4.0,
+            shadow: true,
+            flip_x: true,
+            flip_y: false,
+            crop_zoom: 2.35,
+            crop_x: -0.4,
+            crop_y: 0.8,
+        };
+        let restored = ItemSnapshot::from_item(&item).to_item();
+        assert!((restored.crop_zoom - 2.35).abs() < 0.001);
+        assert!((restored.crop_x + 0.4).abs() < 0.001);
+        assert!((restored.crop_y - 0.8).abs() < 0.001);
+        assert_eq!(restored.style(), item.style());
+    }
+
+    #[test]
     fn hero_layout_has_large_first_photo() {
         for n in 2..=36 {
             let targets = compute_layout(LayoutKind::Hero, n, 14.0, 20.0, InsertRect::DEFAULT);
@@ -1253,6 +1645,9 @@ mod tests {
             shadow: false,
             flip_x: false,
             flip_y: false,
+            crop_zoom: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
         }];
         let moving = Item {
             id: 2,
@@ -1533,6 +1928,9 @@ mod tests {
             shadow: false,
             flip_x: false,
             flip_y: false,
+            crop_zoom: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
         };
         let (nx, ny) = it.local_to_native(50.0, -20.0);
         let (lx, ly) = it.native_to_local(nx, ny);

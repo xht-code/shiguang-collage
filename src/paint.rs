@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::RenderImage;
 use image::{
@@ -8,7 +9,9 @@ use image::{
 };
 use tiny_skia::*;
 
-use crate::model::{CORNERS, DocCanvas, FRAME_HANDLES, InsertRect, Item, ROT_OFFSET, Style};
+use crate::model::{
+    CORNERS, DocCanvas, FRAME_HANDLES, InsertRect, Item, ROT_OFFSET, Style, crop_tile_rect,
+};
 
 pub const ACCENT: (u8, u8, u8) = (174, 90, 71);
 const SHADOW_PAD: f32 = 60.0;
@@ -335,8 +338,134 @@ struct Tile {
     offset_y_px: f32,
 }
 
+struct TileCacheEntry {
+    params: u64,
+    pixels: usize,
+    used: u64,
+    tile: Arc<Tile>,
+}
+
+#[derive(Default)]
+struct TileCache {
+    tick: u64,
+    total_pixels: usize,
+    entries: HashMap<u64, TileCacheEntry>,
+}
+
+const TILE_CACHE_MAX_PIXELS: usize = 16_000_000;
+const TILE_CACHE_MAX_ENTRIES: usize = 64;
+
+fn tile_cache() -> &'static Mutex<TileCache> {
+    static CACHE: OnceLock<Mutex<TileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TileCache::default()))
+}
+
+fn tile_params(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    macro_rules! mix {
+        ($v:expr) => {{
+            hash ^= $v as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }};
+    }
+    let data = photo.data();
+    let step = (data.len() / 256).max(1);
+    let mut i = 0;
+    while i < data.len() {
+        mix!(data[i]);
+        i += step;
+    }
+    mix!(photo.width());
+    mix!(photo.height());
+    mix!(data.len());
+    mix!(w.abs().to_bits());
+    mix!(h.abs().to_bits());
+    mix!(ppu.to_bits());
+    mix!(style.radius.to_bits());
+    mix!(style.border.to_bits());
+    mix!(style.shadow);
+    mix!(style.flip_x);
+    mix!(style.flip_y);
+    mix!(style.crop_zoom_eff().to_bits());
+    mix!(style.crop_x_eff().to_bits());
+    mix!(style.crop_y_eff().to_bits());
+    hash
+}
+
+/// Rasterizes a photo tile, reusing the last tile when only its position/rotation changed.
+/// `cache_id` identifies a photo for its whole lifetime; 0 falls back to the buffer address.
+fn build_tile(
+    photo: &Pixmap,
+    cache_id: u64,
+    w: f32,
+    h: f32,
+    style: &Style,
+    ppu: f32,
+    preshrink: bool,
+) -> Arc<Tile> {
+    if preshrink {
+        return Arc::new(rasterize_tile(photo, w, h, style, ppu, preshrink));
+    }
+    let key = if cache_id == 0 {
+        photo as *const Pixmap as usize as u64
+    } else {
+        cache_id
+    };
+    let params = tile_params(photo, w, h, style, ppu);
+    {
+        let mut cache = tile_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            if entry.params == params {
+                entry.used = tick;
+                return Arc::clone(&entry.tile);
+            }
+        }
+    }
+    let tile = Arc::new(rasterize_tile(photo, w, h, style, ppu, preshrink));
+    let pixels = (tile.pixmap.width() as usize) * (tile.pixmap.height() as usize);
+    let mut cache = tile_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    if let Some(old) = cache.entries.insert(
+        key,
+        TileCacheEntry {
+            params,
+            pixels,
+            used: tick,
+            tile: Arc::clone(&tile),
+        },
+    ) {
+        cache.total_pixels = cache.total_pixels.saturating_sub(old.pixels);
+    }
+    cache.total_pixels += pixels;
+    while cache.entries.len() > TILE_CACHE_MAX_ENTRIES || cache.total_pixels > TILE_CACHE_MAX_PIXELS
+    {
+        let Some(old_key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(key, _)| *key)
+        else {
+            break;
+        };
+        if let Some(old) = cache.entries.remove(&old_key) {
+            cache.total_pixels = cache.total_pixels.saturating_sub(old.pixels);
+        }
+    }
+    tile
+}
+
 /// Bakes cover-crop, flip, rounded corners, border and shadow into a small tile.
-fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32, preshrink: bool) -> Tile {
+fn rasterize_tile(
+    photo: &Pixmap,
+    w: f32,
+    h: f32,
+    style: &Style,
+    ppu: f32,
+    preshrink: bool,
+) -> Tile {
     let wpx = ((w.abs() * ppu).round() as u32).max(1);
     let hpx = ((h.abs() * ppu).round() as u32).max(1);
     let radius = style.radius.max(0.0).min(w.abs() / 2.0).min(h.abs() / 2.0);
@@ -369,7 +498,8 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32, preshrink
     let nw = photo.width() as f32;
     let nh = photo.height() as f32;
     if nw > 0.0 && nh > 0.0 {
-        let cover0 = (wpx as f32 / nw).max(hpx as f32 / nh);
+        let zoom = style.crop_zoom_eff();
+        let cover0 = (wpx as f32 / nw).max(hpx as f32 / nh) * zoom;
         let pre = if preshrink && cover0 < 0.5 {
             let pw = ((nw * cover0 * 2.0).ceil() as u32).max(wpx * 2);
             let ph = ((nh * cover0 * 2.0).ceil() as u32).max(hpx * 2);
@@ -380,11 +510,8 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32, preshrink
         let src = pre.as_ref().unwrap_or(photo);
         let nw = src.width() as f32;
         let nh = src.height() as f32;
-        let cover = (wpx as f32 / nw).max(hpx as f32 / nh);
-        let dw = nw * cover;
-        let dh = nh * cover;
-        let dx = (wpx as f32 - dw) / 2.0;
-        let dy = (hpx as f32 - dh) / 2.0;
+        let cover = (wpx as f32 / nw).max(hpx as f32 / nh) * zoom;
+        let (dw, dh, dx, dy) = crop_tile_rect(nw, nh, wpx as f32, hpx as f32, style);
         let fx = if style.flip_x { -1.0 } else { 1.0 };
         let fy = if style.flip_y { -1.0 } else { 1.0 };
         let tx = dx + if fx < 0.0 { dw } else { 0.0 };
@@ -451,6 +578,7 @@ fn build_tile(photo: &Pixmap, w: f32, h: f32, style: &Style, ppu: f32, preshrink
 fn draw_photo(
     canvas: &mut Pixmap,
     photo: &Pixmap,
+    cache_id: u64,
     x: f32,
     y: f32,
     w: f32,
@@ -465,7 +593,7 @@ fn draw_photo(
     if w.abs() < 0.01 || h.abs() < 0.01 {
         return;
     }
-    let tile = build_tile(photo, w, h, style, ppu, preshrink);
+    let tile = build_tile(photo, cache_id, w, h, style, ppu, preshrink);
     let rad = rot.to_radians();
     let (sin, cos) = rad.sin_cos();
     let cx = origin.0 + x * ppu;
@@ -491,6 +619,7 @@ fn draw_photo(
 /// A photo placed on the document, in canvas-native units.
 pub struct PlacedPhoto<'a> {
     pub photo: &'a Pixmap,
+    pub cache_id: u64,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -567,6 +696,7 @@ pub fn render_document(
         draw_photo(
             &mut canvas,
             p.photo,
+            0,
             p.x,
             p.y,
             p.w,
@@ -666,6 +796,7 @@ pub struct OverlayState<'a> {
     pub guide_v: Option<f32>,
     pub guide_h: Option<f32>,
     pub quiet: bool,
+    pub crop_mode: bool,
     pub insert: InsertRect,
 }
 
@@ -762,40 +893,77 @@ pub fn paint_overlay(
         let hw = (sel.w / 2.0) * unit;
         let hh = (sel.h / 2.0) * unit;
 
+        if ov.crop_mode {
+            let grid = color(255, 252, 247, 0.46);
+            for t in [1.0f32 / 3.0, 2.0 / 3.0] {
+                let gx = -hw + hw * 2.0 * t;
+                let mut pb = PathBuilder::new();
+                pb.move_to(gx, -hh);
+                pb.line_to(gx, hh);
+                if let Some(path) = pb.finish() {
+                    stroke(canvas, &path, grid, 1.0 * dpr, rot, None);
+                }
+                let gy = -hh + hh * 2.0 * t;
+                let mut pb = PathBuilder::new();
+                pb.move_to(-hw, gy);
+                pb.line_to(hw, gy);
+                if let Some(path) = pb.finish() {
+                    stroke(canvas, &path, grid, 1.0 * dpr, rot, None);
+                }
+            }
+        }
+
         if let Some(path) = round_rect_path(-hw, -hh, hw * 2.0, hh * 2.0, 0.0) {
             stroke(canvas, &path, light, 3.6 * dpr, rot, None);
             stroke(canvas, &path, accent, 1.5 * dpr, rot, None);
         }
 
-        let knob_y = -hh - ROT_OFFSET * dpr;
-        let mut pb = PathBuilder::new();
-        pb.move_to(0.0, -hh);
-        pb.line_to(0.0, knob_y + 6.0 * dpr);
-        if let Some(path) = pb.finish() {
-            stroke(canvas, &path, light, 3.2 * dpr, rot, None);
-            stroke(canvas, &path, accent, 1.3 * dpr, rot, None);
+        if !ov.crop_mode {
+            let knob_y = -hh - ROT_OFFSET * dpr;
+            let mut pb = PathBuilder::new();
+            pb.move_to(0.0, -hh);
+            pb.line_to(0.0, knob_y + 6.0 * dpr);
+            if let Some(path) = pb.finish() {
+                stroke(canvas, &path, light, 3.2 * dpr, rot, None);
+                stroke(canvas, &path, accent, 1.3 * dpr, rot, None);
+            }
         }
 
         for (i, corner) in CORNERS.iter().enumerate() {
-            let px = corner[0] * hw;
-            let py = corner[1] * hh;
+            let cxp = corner[0] * hw;
+            let cyp = corner[1] * hh;
             let hs = 4.8 * dpr;
-            if let Some(shadow_path) =
-                round_rect_path(px - hs, py - hs + 1.0 * dpr, hs * 2.0, hs * 2.0, 2.4 * dpr)
-            {
+            if let Some(shadow_path) = round_rect_path(
+                cxp - hs,
+                cyp - hs + 1.0 * dpr,
+                hs * 2.0,
+                hs * 2.0,
+                2.4 * dpr,
+            ) {
                 fill(canvas, &shadow_path, color(40, 24, 14, 0.2), rot);
             }
-            if let Some(path) = round_rect_path(px - hs, py - hs, hs * 2.0, hs * 2.0, 2.4 * dpr) {
-                let c = if ov.active_corner == Some(i) {
+            if let Some(path) = round_rect_path(cxp - hs, cyp - hs, hs * 2.0, hs * 2.0, 2.4 * dpr) {
+                let active = ov.active_corner == Some(i);
+                let c = if active || ov.crop_mode {
                     accent
                 } else {
                     color(255, 253, 249, 1.0)
                 };
                 fill(canvas, &path, c, rot);
-                stroke(canvas, &path, accent, 1.6 * dpr, rot, None);
+                let edge = if ov.crop_mode {
+                    color(255, 252, 247, 0.92)
+                } else {
+                    accent
+                };
+                stroke(canvas, &path, edge, 1.6 * dpr, rot, None);
             }
         }
 
+        if ov.crop_mode {
+            return;
+        }
+
+        let knob_y = -hh - ROT_OFFSET * dpr;
         let kr = 7.4 * dpr;
         let mut pb = PathBuilder::new();
         pb.push_circle(0.0, knob_y, kr);
@@ -1040,6 +1208,7 @@ pub fn render_shell(
         draw_photo(
             &mut canvas,
             p.photo,
+            p.cache_id,
             p.x,
             p.y,
             p.w,
@@ -1257,6 +1426,7 @@ pub fn compose_document(
         .iter()
         .map(|p| PlacedPhoto {
             photo: p.pixmap.as_ref(),
+            cache_id: 0,
             x: p.x,
             y: p.y,
             w: p.w,
@@ -1705,6 +1875,7 @@ mod tests {
                 shadow: false,
                 flip_x: false,
                 flip_y: false,
+                ..Style::default()
             },
         };
         let doc = compose_document(
@@ -1773,6 +1944,7 @@ mod tests {
                 shadow: true,
                 flip_x: true,
                 flip_y: false,
+                ..Style::default()
             },
         };
         let doc = compose_document(
@@ -1791,6 +1963,116 @@ mod tests {
             )
             .unwrap();
         assert_eq!((center.red(), center.green(), center.blue()), (30, 120, 60));
+    }
+
+    #[test]
+    fn crop_pan_and_zoom_reframe_photo_inside_tile() {
+        let bg = bg();
+        let cx = SAFE_X + SAFE_W / 2.0;
+        let cy = SAFE_Y + SAFE_H / 2.0;
+        let mut split = Pixmap::new(200, 100).unwrap();
+        split.fill(color(0, 200, 0, 1.0));
+        split.fill_rect(
+            Rect::from_xywh(100.0, 0.0, 100.0, 100.0).unwrap(),
+            &paint(color(0, 0, 200, 1.0)),
+            Transform::identity(),
+            None,
+        );
+        let spec = ExportPhotoSpec {
+            pixmap: Arc::new(split),
+            x: cx,
+            y: cy,
+            w: 100.0,
+            h: 200.0,
+            rot: 0.0,
+            style: Style::default(),
+        };
+        let sample = |style: Style, fx: f32, fy: f32| -> (u8, u8, u8) {
+            let spec = ExportPhotoSpec {
+                style,
+                ..spec.clone()
+            };
+            let doc = compose_document(
+                0.5,
+                DocCanvas::PORTRAIT,
+                Some(&bg),
+                &[spec],
+                true,
+                InsertRect::DEFAULT,
+            );
+            let (vx, vy) = (cx + (fx - 0.5) * 100.0, cy + (fy - 0.5) * 200.0);
+            let px = doc.pixel((vx * 0.5) as u32, (vy * 0.5) as u32).unwrap();
+            (px.red(), px.green(), px.blue())
+        };
+        // Cover fit crops horizontally: panning right reveals the green left half,
+        // panning left reveals the blue right half.
+        assert_eq!(
+            sample(
+                Style {
+                    crop_x: 1.0,
+                    ..Style::default()
+                },
+                0.5,
+                0.5
+            ),
+            (0, 200, 0)
+        );
+        assert_eq!(
+            sample(
+                Style {
+                    crop_x: -1.0,
+                    ..Style::default()
+                },
+                0.5,
+                0.5
+            ),
+            (0, 0, 200)
+        );
+
+        let mut bands = Pixmap::new(200, 100).unwrap();
+        for (y0, y1, c) in [
+            (0.0, 30.0, (0, 200, 0)),
+            (30.0, 70.0, (0, 0, 200)),
+            (70.0, 100.0, (200, 0, 0)),
+        ] {
+            bands.fill_rect(
+                Rect::from_xywh(0.0, y0, 200.0, y1 - y0).unwrap(),
+                &paint(color(c.0, c.1, c.2, 1.0)),
+                Transform::identity(),
+                None,
+            );
+        }
+        let band_spec = ExportPhotoSpec {
+            pixmap: Arc::new(bands),
+            ..spec.clone()
+        };
+        let band_sample = |style: Style| -> (u8, u8, u8) {
+            let spec = ExportPhotoSpec {
+                style,
+                ..band_spec.clone()
+            };
+            let doc = compose_document(
+                0.5,
+                DocCanvas::PORTRAIT,
+                Some(&bg),
+                &[spec],
+                true,
+                InsertRect::DEFAULT,
+            );
+            let (vx, vy) = (cx, cy + (0.2 - 0.5) * 200.0);
+            let px = doc.pixel((vx * 0.5) as u32, (vy * 0.5) as u32).unwrap();
+            (px.red(), px.green(), px.blue())
+        };
+        // At cover fit the top 20% of the tile shows the green band; zooming 2× around the
+        // center pushes that band out of view so the blue band fills the same spot.
+        assert_eq!(band_sample(Style::default()), (0, 200, 0));
+        assert_eq!(
+            band_sample(Style {
+                crop_zoom: 2.0,
+                ..Style::default()
+            }),
+            (0, 0, 200)
+        );
     }
 
     #[test]
@@ -1851,6 +2133,7 @@ mod tests {
             shadow: false,
             flip_x: false,
             flip_y: false,
+            ..Style::default()
         };
         for (w, h, rot) in [
             (300.0f32, 600.0f32, 0.0f32),
@@ -1930,6 +2213,7 @@ mod tests {
                 shadow: false,
                 flip_x: false,
                 flip_y: false,
+                ..Style::default()
             },
         }
     }
@@ -2066,6 +2350,7 @@ mod tests {
         let photo = spec.pixmap.clone();
         let placed = [PlacedPhoto {
             photo: photo.as_ref(),
+            cache_id: 0,
             x: spec.x,
             y: spec.y,
             w: spec.w,
@@ -2263,5 +2548,14 @@ mod tests {
         assert_eq!(free.width(), 1748);
         let corner = free.pixel(10, 10).unwrap();
         assert_eq!((corner.red(), corner.green(), corner.blue()), (200, 80, 40));
+    }
+
+    #[test]
+    fn tile_cache_separates_photos_with_identical_pixels() {
+        let photo = solid_pixmap(32, 24, 200, 80, 40);
+        let style = Style::default();
+        let first = build_tile(&photo, 101, 100.0, 80.0, &style, 1.0, false);
+        let second = build_tile(&photo, 102, 100.0, 80.0, &style, 1.0, false);
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 }

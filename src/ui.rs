@@ -31,9 +31,12 @@ pub const ACCENT_SOFT: u32 = 0xf4e3da;
 pub const ACCENT_WASH: u32 = 0xfaf1ec;
 pub const SAGE: u32 = 0x8ca588;
 pub const DANGER: u32 = 0xa54637;
+/// Above this many document pixels a settled redraw is slow enough to preview first.
+const SLOW_RENDER_PIXELS: f32 = 1_200_000.0;
 
 struct OwnedPhoto {
     pixmap: Arc<Pixmap>,
+    cache_id: u64,
     x: f32,
     y: f32,
     w: f32,
@@ -51,12 +54,15 @@ struct OwnedOverlay {
     guide_v: Option<f32>,
     guide_h: Option<f32>,
     quiet: bool,
+    crop_mode: bool,
     insert: InsertRect,
 }
 
 struct SceneJob {
     seq: u64,
     key: u64,
+    content_key: u64,
+    content_key_without_hover: u64,
     s: f32,
     wg: WorldGeom,
     shell_w_px: u32,
@@ -74,15 +80,19 @@ struct SceneJob {
     insert: InsertRect,
     overlay: Option<OwnedOverlay>,
     editor_overlay: Option<(InsertRect, Option<usize>, Option<usize>)>,
+    view: Option<[f32; 4]>,
 }
 
 struct SceneJobOutput {
     seq: u64,
     key: u64,
+    content_key: u64,
+    content_key_without_hover: u64,
     s: f32,
     wg: WorldGeom,
     image: Arc<RenderImage>,
     bg_cache: Option<(u64, u32, u32, Arc<Pixmap>)>,
+    view: Option<[f32; 4]>,
 }
 
 fn run_scene_job(job: SceneJob) -> SceneJobOutput {
@@ -110,6 +120,7 @@ fn run_scene_job(job: SceneJob) -> SceneJobOutput {
         .iter()
         .map(|p| PlacedPhoto {
             photo: p.pixmap.as_ref(),
+            cache_id: p.cache_id,
             x: p.x,
             y: p.y,
             w: p.w,
@@ -127,6 +138,7 @@ fn run_scene_job(job: SceneJob) -> SceneJobOutput {
         guide_v: o.guide_v,
         guide_h: o.guide_h,
         quiet: o.quiet,
+        crop_mode: o.crop_mode,
         insert: o.insert,
     });
     let mut pixmap = paint::render_shell(
@@ -160,10 +172,13 @@ fn run_scene_job(job: SceneJob) -> SceneJobOutput {
     SceneJobOutput {
         seq: job.seq,
         key: job.key,
+        content_key: job.content_key,
+        content_key_without_hover: job.content_key_without_hover,
         s: job.s,
         wg: job.wg,
         image,
         bg_cache,
+        view: job.view,
     }
 }
 
@@ -193,7 +208,16 @@ impl CollageApp {
         self.auto_sync_ui(window, cx);
     }
 
-    fn scene_key(&self, dpr_eff: f32) -> u64 {
+    /// Hash of every input that changes the picture, independent of preview resolution.
+    fn scene_content_key(&self) -> u64 {
+        self.scene_content_key_inner(true)
+    }
+
+    fn scene_content_key_without_hover(&self) -> u64 {
+        self.scene_content_key_inner(false)
+    }
+
+    fn scene_content_key_inner(&self, include_hover: bool) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         macro_rules! mix {
             ($v:expr) => {{
@@ -209,7 +233,6 @@ impl CollageApp {
         mix!(self.mode == Mode::Batch);
         mix_f!(self.fit);
         mix_f!(self.zoom);
-        mix_f!(dpr_eff);
         mix_f!(self.vp_size.0);
         mix_f!(self.vp_size.1);
         mix!(self.show_guides);
@@ -259,7 +282,10 @@ impl CollageApp {
         mix!(self.items.len());
         mix!(self.assets.len());
         mix!(self.selected_id.unwrap_or(0));
-        mix!(self.hover_id.unwrap_or(0));
+        if include_hover {
+            mix!(self.hover_id.unwrap_or(0));
+        }
+        mix!(self.crop_edit.unwrap_or(0));
         for it in &self.items {
             mix!(it.id);
             let (x, y, w, hh, rot) = self.display_geom(it);
@@ -273,6 +299,9 @@ impl CollageApp {
             mix!(it.shadow);
             mix!(it.flip_x);
             mix!(it.flip_y);
+            mix_f!(it.crop_zoom);
+            mix_f!(it.crop_x);
+            mix_f!(it.crop_y);
         }
         if let Some(anim) = &self.anim {
             mix_f!(anim.t);
@@ -301,6 +330,15 @@ impl CollageApp {
                 DragKind::Pan { .. } => {
                     mix!(4u64);
                 }
+                DragKind::CropPan { moved, .. } => {
+                    mix!(5u64);
+                    mix!(*moved);
+                }
+                DragKind::CropZoom { corner, moved, .. } => {
+                    mix!(6u64);
+                    mix!(*corner as u64);
+                    mix!(*moved);
+                }
             }
         } else {
             mix!(0u64);
@@ -318,6 +356,69 @@ impl CollageApp {
         h
     }
 
+    fn scene_key(&self, dpr_eff: f32, view: Option<[u32; 4]>) -> u64 {
+        let mut h = self.scene_content_key();
+        macro_rules! mix {
+            ($v:expr) => {{
+                h ^= ($v as u64);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }};
+        }
+        mix!(dpr_eff.to_bits());
+        mix!(view.is_some());
+        if let Some([vx, vy, vw, vh]) = view {
+            mix!(vx);
+            mix!(vy);
+            mix!(vw);
+            mix!(vh);
+        }
+        h
+    }
+
+    fn interaction_overlay_state(&self) -> (Option<usize>, bool, Option<f32>, Option<f32>) {
+        let (active_corner, rotating) = match self.drag.as_ref().map(|d| &d.kind) {
+            Some(DragKind::Resize { corner, .. }) | Some(DragKind::CropZoom { corner, .. }) => {
+                (Some(*corner), false)
+            }
+            Some(DragKind::Rotate { .. }) => (None, true),
+            _ => (None, false),
+        };
+        (
+            active_corner,
+            rotating,
+            self.drag.as_ref().and_then(|d| d.guides_v),
+            self.drag.as_ref().and_then(|d| d.guides_h),
+        )
+    }
+
+    /// World-space pixel rect that intersects the visible stage, so preview renders only
+    /// rasterize the part of the document that can actually be seen.
+    fn preview_view_px(&self, s: f32, dpr_eff: f32, wg: &WorldGeom) -> [u32; 4] {
+        let stage_w = self.vp_size.0.max(1.0);
+        let stage_h = self.vp_size.1.max(1.0);
+        let page = self.canvas();
+        let left = page.w * s / 2.0 + (wg.pad_left + SHELL_MARGIN) * s
+            - self.pan.x.as_f32()
+            - stage_w / 2.0;
+        let top = page.h * s / 2.0 + (wg.pad_top + SHELL_MARGIN) * s
+            - self.pan.y.as_f32()
+            - stage_h / 2.0;
+        let world_w = (wg.world_w * dpr_eff).round().max(1.0);
+        let world_h = (wg.world_h * dpr_eff).round().max(1.0);
+        const MARGIN: f32 = 24.0;
+        let x0 = ((left - MARGIN) * dpr_eff)
+            .floor()
+            .clamp(0.0, world_w - 1.0);
+        let y0 = ((top - MARGIN) * dpr_eff).floor().clamp(0.0, world_h - 1.0);
+        let x1 = ((left + stage_w + MARGIN) * dpr_eff)
+            .ceil()
+            .clamp(x0 + 1.0, world_w);
+        let y1 = ((top + stage_h + MARGIN) * dpr_eff)
+            .ceil()
+            .clamp(y0 + 1.0, world_h);
+        [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
+    }
+
     pub fn ensure_scene(&mut self, dpr: f32, cx: &mut Context<Self>) {
         if self.zooming && self.scene.is_some() {
             return;
@@ -326,38 +427,104 @@ impl CollageApp {
             .frame_editor
             .as_ref()
             .is_some_and(|ed| ed.drag.is_some());
-        let interacting = self
-            .drag
-            .as_ref()
-            .is_some_and(|d| !matches!(&d.kind, DragKind::Pan { .. }))
-            || self.anim.is_some()
+        let crop_dragging = matches!(
+            self.drag.as_ref().map(|d| &d.kind),
+            Some(DragKind::CropPan { .. } | DragKind::CropZoom { .. })
+        );
+        let wants_inline = self.drag.as_ref().is_some_and(|d| {
+            !matches!(
+                &d.kind,
+                DragKind::Pan { .. } | DragKind::CropPan { .. } | DragKind::CropZoom { .. }
+            )
+        }) || self.anim.is_some()
             || frame_dragging;
-        let dpr_eff = if interacting {
-            dpr.clamp(1.0, 1.5)
-        } else {
-            dpr.clamp(1.0, 2.0)
-        };
         let s = self.fit * self.zoom;
+        let page = self.canvas();
+        let content_key = self.scene_content_key();
+        let content_key_without_hover = self.scene_content_key_without_hover();
+        let full_unit = s * dpr.clamp(1.0, 2.0);
+        let full_px = page.w * page.h * full_unit * full_unit;
+        let slow_render = full_px > SLOW_RENDER_PIXELS;
+        let manual_preview = crop_dragging || self.slider_drag.is_some();
+        let scene_ready = self.scene.is_some();
+        let dpr_eff = dpr.clamp(1.0, 2.0);
         let unit = s * dpr_eff;
         let wg = self.world_geometry(s);
         let shell_w_px = ((wg.world_w * dpr_eff).round().max(1.0)) as u32;
         let shell_h_px = ((wg.world_h * dpr_eff).round().max(1.0)) as u32;
         let origin_x = (wg.pad_left + SHELL_MARGIN) * dpr_eff;
         let origin_y = (wg.pad_top + SHELL_MARGIN) * dpr_eff;
-        let page = self.canvas();
         let (doc_w, doc_h) = page.pixel_size(unit);
+        let wanted_view = {
+            let view = self.preview_view_px(s, dpr_eff, &wg);
+            (view != [0, 0, shell_w_px, shell_h_px]).then_some(view)
+        };
+        let settled_preview = !wants_inline
+            && !manual_preview
+            && slow_render
+            && self
+                .scene
+                .as_ref()
+                // Canvas zoom already stretches the previous full-quality frame; rebuilding a
+                // viewport preview first would only delay the sharp full-world frame.
+                .is_some_and(|scene| {
+                    (scene.scale - s).abs() <= 0.0005
+                        && scene.content_key != content_key
+                        && scene.content_key_without_hover != content_key_without_hover
+                });
+        // Crop drags and slider scrubs re-composite the photos, so they render asynchronously
+        // in the visible viewport only; at high zoom a settled state change paints that same
+        // full-resolution viewport frame first instead of leaving the old picture on screen.
+        // Unchanged photo tiles are reused from the cache inside `build_tile`.
+        let inline_preview = wants_inline && !(slow_render && scene_ready);
+        // A view-limited scene only covers the viewport it was rendered for. Keep refreshing
+        // that view while the follow-up full-world job is pending and the user pans or zooms
+        // beyond it, otherwise the uncovered area would show through as blank.
+        let preview_view_clipped = self.scene.as_ref().is_some_and(|scene| {
+            let Some(view) = scene.view else {
+                return false;
+            };
+            let Some([vx, vy, vw, vh]) = wanted_view else {
+                return true;
+            };
+            // Compare in document-native coordinates so a padding change between zoom levels
+            // does not masquerade as uncovered content.
+            let old_left = (view[0] - scene.wg.pad_left - SHELL_MARGIN) / scene.scale;
+            let old_top = (view[1] - scene.wg.pad_top - SHELL_MARGIN) / scene.scale;
+            let old_right = old_left + view[2] / scene.scale;
+            let old_bottom = old_top + view[3] / scene.scale;
+            let new_left = (vx as f32 / dpr_eff - wg.pad_left - SHELL_MARGIN) / s;
+            let new_top = (vy as f32 / dpr_eff - wg.pad_top - SHELL_MARGIN) / s;
+            let new_right = new_left + vw as f32 / dpr_eff / s;
+            let new_bottom = new_top + vh as f32 / dpr_eff / s;
+            let eps = 0.01;
+            new_left < old_left - eps
+                || new_top < old_top - eps
+                || new_right > old_right + eps
+                || new_bottom > old_bottom + eps
+        });
+        let fast_preview = manual_preview
+            || (wants_inline && slow_render && scene_ready)
+            || settled_preview
+            || preview_view_clipped;
 
         let frame_id = self.frame_cache_id();
         let frame_art: Option<FrameArt> = match &self.frame_editor {
             Some(ed) => Some(ed.art.clone()),
             None => self.active_frame_art(),
         };
-        let key = self.scene_key(dpr_eff);
+        let preview_view = if self.scene.is_some() && !inline_preview && fast_preview {
+            wanted_view
+        } else {
+            None
+        };
+        let key = self.scene_key(dpr_eff, preview_view);
         if let Some(scene) = &self.scene {
             if scene.key == key {
                 if self.scene_job.take().is_some() {
                     self.scene_job_seq += 1;
                 }
+                self.scene_job_preview = false;
                 return;
             }
         }
@@ -389,8 +556,10 @@ impl CollageApp {
         // Settled (non-interactive) redraws run off the UI thread so high-zoom renders
         // never freeze the window; the previous bitmap stays on screen (GPU-stretched)
         // until the fresh one is swapped in.
-        if self.scene.is_some() && !interacting {
-            if self.scene_job.is_some() {
+        if self.scene.is_some() && !inline_preview {
+            // A cheap preview for the newest state may supersede a slow full-quality job
+            // that is still baking for an older key; the old result is dropped by seq.
+            if self.scene_job.is_some() && !(fast_preview && !self.scene_job_preview) {
                 return;
             }
             let mut photos: Vec<OwnedPhoto> = Vec::new();
@@ -400,6 +569,7 @@ impl CollageApp {
                         let (x, y, w, h, rot) = self.display_geom(it);
                         photos.push(OwnedPhoto {
                             pixmap: Arc::clone(&asset.proxy),
+                            cache_id: it.id,
                             x,
                             y,
                             w,
@@ -415,6 +585,7 @@ impl CollageApp {
                     if Some(*id) == self.batch_selected {
                         photos.push(OwnedPhoto {
                             pixmap: Arc::clone(pix),
+                            cache_id: *id,
                             x: bx,
                             y: by,
                             w: bw,
@@ -431,29 +602,46 @@ impl CollageApp {
                 let hover_item = self
                     .hover_id
                     .and_then(|id| self.items.iter().find(|it| it.id == id).cloned());
+                let (active_corner, rotating, guide_v, guide_h) = self.interaction_overlay_state();
                 Some(OwnedOverlay {
                     show_guides: self.show_guides,
                     selected: self.selected().cloned(),
                     hover: hover_item,
-                    active_corner: None,
-                    rotating: false,
-                    guide_v: None,
-                    guide_h: None,
-                    quiet: false,
+                    active_corner,
+                    rotating,
+                    guide_v,
+                    guide_h,
+                    quiet: self.anim.is_some(),
+                    crop_mode: self.crop_edit.is_some(),
                     insert,
                 })
             };
             self.scene_job_seq += 1;
             self.scene_job = Some(key);
+            self.scene_job_preview = fast_preview;
+            let view = preview_view.map(|[x, y, vw, vh]| {
+                [
+                    x as f32 / dpr_eff,
+                    y as f32 / dpr_eff,
+                    vw as f32 / dpr_eff,
+                    vh as f32 / dpr_eff,
+                ]
+            });
+            let (job_shell_w, job_shell_h, job_origin_x, job_origin_y) = match preview_view {
+                Some([x, y, vw, vh]) => (vw, vh, origin_x - x as f32, origin_y - y as f32),
+                None => (shell_w_px, shell_h_px, origin_x, origin_y),
+            };
             let job = SceneJob {
                 seq: self.scene_job_seq,
                 key,
+                content_key,
+                content_key_without_hover,
                 s,
                 wg,
-                shell_w_px,
-                shell_h_px,
-                origin_x,
-                origin_y,
+                shell_w_px: job_shell_w,
+                shell_h_px: job_shell_h,
+                origin_x: job_origin_x,
+                origin_y: job_origin_y,
                 unit,
                 dpr_eff,
                 page,
@@ -465,6 +653,7 @@ impl CollageApp {
                 insert,
                 overlay,
                 editor_overlay,
+                view,
             };
             cx.spawn(async move |this, cx| {
                 let out = cx
@@ -476,12 +665,16 @@ impl CollageApp {
                         return;
                     }
                     app.scene_job = None;
+                    app.scene_job_preview = false;
                     app.bg_scaled_cache = out.bg_cache;
                     app.scene = Some(CachedScene {
                         key: out.key,
+                        content_key: out.content_key,
+                        content_key_without_hover: out.content_key_without_hover,
                         image: out.image,
                         scale: out.s,
                         wg: out.wg,
+                        view: out.view,
                     });
                     cx.refresh_windows();
                 });
@@ -491,6 +684,7 @@ impl CollageApp {
         }
 
         self.scene_job = None;
+        self.scene_job_preview = false;
         self.scene_job_seq += 1;
         if let Some(art) = frame_art.as_ref() {
             let need_bg = match &self.bg_scaled_cache {
@@ -519,6 +713,7 @@ impl CollageApp {
                         let (x, y, w, h, rot) = self.display_geom(it);
                         photos.push(PlacedPhoto {
                             photo: asset.proxy.as_ref(),
+                            cache_id: it.id,
                             x,
                             y,
                             w,
@@ -534,6 +729,7 @@ impl CollageApp {
                     if Some(*id) == self.batch_selected {
                         photos.push(PlacedPhoto {
                             photo: pix.as_ref(),
+                            cache_id: *id,
                             x: bx,
                             y: by,
                             w: bw,
@@ -551,20 +747,17 @@ impl CollageApp {
                 let hover_item = self
                     .hover_id
                     .and_then(|id| self.items.iter().find(|it| it.id == id));
-                let (active_corner, rotating) = match self.drag.as_ref().map(|d| &d.kind) {
-                    Some(DragKind::Resize { corner, .. }) => (Some(*corner), false),
-                    Some(DragKind::Rotate { .. }) => (None, true),
-                    _ => (None, false),
-                };
+                let (active_corner, rotating, guide_v, guide_h) = self.interaction_overlay_state();
                 Some(OverlayState {
                     show_guides: self.show_guides,
                     selected: sel_item,
                     hover: hover_item,
                     active_corner,
                     rotating,
-                    guide_v: self.drag.as_ref().and_then(|d| d.guides_v),
-                    guide_h: self.drag.as_ref().and_then(|d| d.guides_h),
+                    guide_v,
+                    guide_h,
                     quiet: self.anim.is_some(),
+                    crop_mode: self.crop_edit.is_some(),
                     insert,
                 })
             };
@@ -599,9 +792,12 @@ impl CollageApp {
         let image = paint::render_image_from_pixmap(&pixmap);
         self.scene = Some(CachedScene {
             key,
+            content_key,
+            content_key_without_hover,
             image,
             scale: s,
             wg,
+            view: None,
         });
     }
 
@@ -1168,6 +1364,8 @@ impl CollageApp {
 
     fn layout_thumb(&self, kind: LayoutKind) -> impl IntoElement + use<> {
         let active = self.layout == kind;
+        let insert = self.layout_insert();
+        let landscape = insert.w > insert.h;
         let ink: Rgba = if active { rgb(ACCENT) } else { rgb(0xb3a192) };
         let rect = |x: f32, y: f32, w: f32, h: f32, alpha: f32| {
             div()
@@ -1196,6 +1394,10 @@ impl CollageApp {
                 .child(rect(26.0, 6.0, 16.0, 12.0, 0.86))
                 .child(rect(7.0, 22.0, 16.0, 12.0, 0.86))
                 .child(rect(26.0, 22.0, 16.0, 12.0, 0.86)),
+            LayoutKind::Hero if landscape => thumb
+                .child(rect(7.0, 5.0, 21.0, 32.0, 0.86))
+                .child(rect(31.0, 5.0, 14.0, 15.0, 0.5))
+                .child(rect(31.0, 22.0, 14.0, 15.0, 0.5)),
             LayoutKind::Hero => thumb
                 .child(rect(7.0, 5.0, 35.0, 16.0, 0.86))
                 .child(rect(7.0, 25.0, 16.5, 11.0, 0.5))
@@ -1550,7 +1752,7 @@ impl CollageApp {
 
         let vp_bounds = self.vp_bounds.clone();
         let image = self.scene.as_ref().map(|s| s.image.clone());
-        let scene_geom = self.scene.as_ref().map(|s| (s.scale, s.wg));
+        let scene_geom = self.scene.as_ref().map(|s| (s.scale, s.wg, s.view));
         let pan = self.pan;
         let fit = self.fit;
         let zoom = self.zoom;
@@ -1573,7 +1775,7 @@ impl CollageApp {
             move |bounds, (), window, _cx| {
                 vp_bounds.set(bounds);
                 let Some(image) = image.clone() else { return };
-                let Some((scene_s, scene_wg)) = scene_geom else {
+                let Some((scene_s, scene_wg, scene_view)) = scene_geom else {
                     return;
                 };
                 let s = fit * zoom;
@@ -1586,9 +1788,11 @@ impl CollageApp {
                     bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0 + pan.y.as_f32()
                         - page.h * s / 2.0
                         - (scene_wg.pad_top + SHELL_MARGIN) * k;
+                let [vx, vy, vw, vh] =
+                    scene_view.unwrap_or([0.0, 0.0, scene_wg.world_w, scene_wg.world_h]);
                 let dest = Bounds {
-                    origin: point(px(ox), px(oy)),
-                    size: size(px(scene_wg.world_w * k), px(scene_wg.world_h * k)),
+                    origin: point(px(ox + vx * k), px(oy + vy * k)),
+                    size: size(px(vw * k), px(vh * k)),
                 };
                 let _ = window.paint_image(dest, dest, Corners::default(), image, 0, false);
             },
@@ -1697,7 +1901,7 @@ impl CollageApp {
                         false,
                         self.zoom <= MIN_ZOOM + 0.0001,
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.set_zoom(this.zoom - 0.1, cx);
+                            this.set_zoom_click(this.zoom - 0.1, cx);
                         }),
                     ))
                     .child(
@@ -1716,7 +1920,7 @@ impl CollageApp {
                         false,
                         self.zoom >= MAX_ZOOM - 0.0001,
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.set_zoom(this.zoom + 0.1, cx);
+                            this.set_zoom_click(this.zoom + 0.1, cx);
                         }),
                     ))
                     .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)).mx(px(3.)))
@@ -1735,7 +1939,7 @@ impl CollageApp {
                             .text_color(rgb(INK_SOFT))
                             .child("适应")
                             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.set_zoom(1.0, cx);
+                                this.set_zoom_click(1.0, cx);
                             })),
                     ),
             );
@@ -1868,6 +2072,20 @@ impl CollageApp {
                         let len = (dx * dx + dy * dy).sqrt().max(1.0);
                         (
                             format!("缩放 {}%", ((sel.w / sel.base_w) * 100.0).round() as i32),
+                            vx + dx / len * 28.0,
+                            vy + dy / len * 28.0,
+                        )
+                    }
+                    DragKind::CropZoom { corner, .. } => {
+                        let c = CORNERS[*corner];
+                        let p = sel.local_to_native(c[0] * sel.w / 2.0, c[1] * sel.h / 2.0);
+                        let (vx, vy) = self.native_to_viewport(p.0, p.1);
+                        let (cx0, cy0) = self.native_to_viewport(sel.x, sel.y);
+                        let dx = vx - cx0;
+                        let dy = vy - cy0;
+                        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                        (
+                            format!("画面 {}%", (sel.crop_zoom * 100.0).round() as i32),
                             vx + dx / len * 28.0,
                             vy + dy / len * 28.0,
                         )
@@ -2517,6 +2735,7 @@ impl CollageApp {
 
         let flip_x = sel.flip_x;
         let flip_y = sel.flip_y;
+        let crop_mode = self.crop_edit == Some(sel.id);
 
         let mut el = v_flex().gap(px(0.)).w_full();
         el = el.child(self.sel_card(asset.name.clone(), meta, asset.thumb.clone(), Some(close)));
@@ -2529,16 +2748,32 @@ impl CollageApp {
                     .ml(px(2.))
                     .mb(px(2.))
                     .child(
-                        Icon::new(IconName::MousePointer2)
-                            .size(px(13.))
-                            .text_color(rgb(0xa08d80)),
+                        Icon::new(if crop_mode {
+                            IconName::Crop
+                        } else {
+                            IconName::MousePointer2
+                        })
+                        .size(px(13.))
+                        .text_color(if crop_mode {
+                            rgb(ACCENT)
+                        } else {
+                            rgb(0xa08d80)
+                        }),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .line_height(px(16.3))
-                            .text_color(rgb(MUTED))
-                            .child("拖动移动 · 拖角缩放 · 拖顶部圆点旋转"),
+                            .text_color(if crop_mode {
+                                rgb(ACCENT_DEEP)
+                            } else {
+                                rgb(MUTED)
+                            })
+                            .child(if crop_mode {
+                                "拖动移动画面 · 拖角放大缩小 · 双击完成"
+                            } else {
+                                "拖动移动 · 拖角缩放 · 拖顶部圆点旋转"
+                            }),
                     ),
             )
             // 变换
@@ -2684,6 +2919,41 @@ impl CollageApp {
                                     this.center_selected(cx);
                                     this.sync_inspector_inputs(window, cx);
                                     cx.refresh_windows();
+                                }),
+                            )),
+                    ),
+            )
+            // 画面
+            .child(
+                self.prop_section()
+                    .child(h_flex().mb(px(12.)).w_full().child(section_heading("画面")))
+                    .child(self.slider_row(
+                        SliderKind::CropZoom,
+                        "画面缩放",
+                        format!("{}%", (sel.crop_zoom * 100.0).round() as i32),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .w_full()
+                            .mt(px(2.))
+                            .child(quick_button(
+                                "crop-toggle",
+                                IconName::Crop,
+                                "调整画面",
+                                crop_mode,
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_crop_edit(window, cx);
+                                }),
+                            ))
+                            .child(quick_button(
+                                "crop-reset",
+                                IconName::RefreshCcw,
+                                "重置画面",
+                                false,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.reset_selected_crop(cx);
                                 }),
                             )),
                     ),
@@ -4761,7 +5031,7 @@ impl Render for CollageApp {
 
 fn slider_unit(kind: SliderKind) -> &'static str {
     match kind {
-        SliderKind::Scale => "%",
+        SliderKind::Scale | SliderKind::CropZoom => "%",
         SliderKind::Rot | SliderKind::BatchRot => "°",
         _ => "px",
     }
